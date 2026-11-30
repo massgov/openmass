@@ -88,9 +88,6 @@ if (getenv('HTTP_USER_AGENT') !== 'Symfony BrowserKit') {
   $config['system.logging']['error_level'] = 'verbose';
 }
 
-// Make the Static Google Map API key available to CircleCI.
-$settings['static_google_map'] = getenv('STATIC_GOOGLE_MAP');
-
 /**
  * Skip file system permissions hardening.
  *
