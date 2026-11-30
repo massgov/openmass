@@ -6604,8 +6604,8 @@ function mass_theme_theme_suggestions_page_alter(array &$suggestions, array $var
     }
   }
   $path_args = explode('/', trim(\Drupal::service('path.current')->getPath(), '/'));
-  // Use a simplified layout for /user* and /tfa*.
-  if (!$is_error_page && ($path_args[0] === 'user' || $path_args[0] === 'tfa')) {
+  // Use a simplified layout for /user*.
+  if (!$is_error_page && $path_args[0] === 'user') {
     $suggestions[] = 'page__simple';
   }
 }
