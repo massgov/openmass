@@ -33,6 +33,7 @@
       var currentStep;
       var currentParams;
       var responseHash;
+      var removeAccordionResizeHandlers;
 
       if (typeof drupalSettings.decisionTree !== 'undefined') {
         rootId = Object.keys(drupalSettings.decisionTree)[0];
@@ -52,6 +53,10 @@
             responses: drupalSettings.decisionTree.responses
           };
 
+          if (removeAccordionResizeHandlers) {
+            removeAccordionResizeHandlers();
+          }
+
           switch (currentStepType()) {
             case 'root':
               $content.html(rootContentTpl(data));
@@ -65,7 +70,7 @@
           }
 
           initializeButtons();
-          Drupal.behaviors.MassAccordions.create($content[0]);
+          removeAccordionResizeHandlers = Drupal.behaviors.MassAccordions.create($content[0]);
           if (typeof window.fitvids === 'function') {
             window.fitvids('.main-content .js-ma-responsive-video');
           }
