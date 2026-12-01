@@ -86,7 +86,7 @@
           {{#if step.editLink }}<a href="{{step.editLink}}" class="edit-link">[edit]</a>{{/if}}
           Question
         </h2>
-        <h3 class="ma__decision-tree__qa" id="question">{{step.text}}</h3>
+        <h3 class="ma__decision-tree__qa" id="question" tabindex="-1">{{step.text}}</h3>
         {{#if step.details}}
         <p>{{{step.details}}}</p>
         {{/if}}
@@ -133,12 +133,12 @@
                 {{#each responses}}
                 <li class="ma__link-list__item">
                   <span class="ma__input-checkbox">
-                    <input type="checkbox" value="checkbox" id="checkbox-test" checked disabled>
-                    <label for="checkbox-test"><span>{{explainer}}</span></label>
+                    <input type="checkbox" value="checkbox" id="decision-tree-response-{{@index}}" checked disabled>
+                    <label for="decision-tree-response-{{@index}}"><span>{{explainer}}</span></label>
                   </span>
                 </li>
                 {{/each}}
-              <ul>
+              </ul>
             </div>
           </section>
         </div>
@@ -153,7 +153,7 @@
           {{#if step.editLink }}<a href="{{step.editLink}}" class="edit-link">[edit]</a>{{/if}}
           Answer
         </h2>
-        <h3 class="ma__decision-tree__qa">{{step.text}}</h3>
+        <h3 class="ma__decision-tree__qa" tabindex="-1">{{step.text}}</h3>
         {{#if step.details}}
         <p>{{{step.details}}}</p>
         {{/if}}
@@ -202,12 +202,12 @@
                 {{#each responses}}
                 <li class="ma__link-list__item">
                   <span class="ma__input-checkbox">
-                    <input type="checkbox" value="checkbox" id="checkbox-test" checked disabled>
-                    <label for="checkbox-test"><span>{{explainer}}</span></label>
+                    <input type="checkbox" value="checkbox" id="decision-tree-response-{{@index}}" checked disabled>
+                    <label for="decision-tree-response-{{@index}}"><span>{{explainer}}</span></label>
                   </span>
                 </li>
                 {{/each}}
-              <ul>
+              </ul>
             </div>
           </section>
         </div>

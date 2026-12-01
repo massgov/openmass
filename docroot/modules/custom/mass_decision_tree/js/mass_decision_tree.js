@@ -32,6 +32,7 @@
       drupalSettings.decisionTree.responses = [];
       var currentStep;
       var currentParams;
+      var responseHash;
 
       if (typeof drupalSettings.decisionTree !== 'undefined') {
         rootId = Object.keys(drupalSettings.decisionTree)[0];
@@ -64,9 +65,9 @@
           }
 
           initializeButtons();
-          Drupal.behaviors.MassAccordions.create($content);
-          if ($('.js-ma-responsive-video').length) {
-            window.fitVids($('.js-ma-responsive-video'));
+          Drupal.behaviors.MassAccordions.create($content[0]);
+          if (typeof window.fitvids === 'function') {
+            window.fitvids('.main-content .js-ma-responsive-video');
           }
         }
       };
@@ -77,6 +78,8 @@
       function onHashChange() {
         // Update the destination parameter on edit URLs.
         var hash = window.location.hash;
+        var focusStep = hash === responseHash;
+        responseHash = null;
         if (hash) {
           $('a[href*="?destination"]').each(function () {
             var hrefArray = $(this).attr('href').split('#');
@@ -89,6 +92,13 @@
         getParams();
         updateResponsesFromParam();
         displayStep(currentParams.step);
+
+        if (focusStep) {
+          var stepHeading = $content.find('.ma__decision-tree__qa[tabindex="-1"]')[0];
+          if (stepHeading) {
+            stepHeading.focus({preventScroll: true});
+          }
+        }
 
         // scroll newly-rendered section into view
         $('html,body').animate({
@@ -282,7 +292,11 @@
             updateParamFromResponses();
           }
 
-          window.location.hash = concatParams();
+          var nextHash = '#' + concatParams();
+          if (nextHash !== window.location.hash) {
+            responseHash = nextHash;
+            window.location.hash = nextHash;
+          }
         });
 
         // Remove the most recent response and go back a step.
