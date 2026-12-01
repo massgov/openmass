@@ -1,5 +1,18 @@
 
 
+## [0.500.0] - December 1, 2026
+
+### Fixed
+  - DP-49629: Pinned Node 24 in CircleCI to fix build job failures.
+  
+### Security
+  - DP-49639: Raised the required PHP versions to 8.3.37, 8.4.28 and 8.5.13 and the DDEV minimum to 8.4.28.
+  
+### Changed
+  - DP-49653: Moved the Akamai API URL to an environment variable.
+  
+
+
 ## [0.499.2] - November 25, 2026
 
 ### Security
