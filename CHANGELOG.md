@@ -1,5 +1,12 @@
 
 
+## [0.499.3] - December 2, 2026
+
+### Security
+  - DP-49730: Updated OpenID Connect, Allowed Formats, and dependencies. Backported configurations.
+
+
+
 ## [0.499.2] - November 25, 2026
 
 ### Security
