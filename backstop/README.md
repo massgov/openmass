@@ -132,6 +132,12 @@ browser's broken-image appearance in the full-page comparison. Other images
 must still finish loading and decoding, and layout must stabilize. Broken
 images alone do not fail a comparison, including when both environments have
 the same broken image; only their visual differences affect the comparison.
+Images from other hosts than the site under test (`thirdPartyImageTimeout`,
+10 seconds by default) are captured as they are once their deadline passes and
+are listed in `imageErrors`, so one stalled third-party request cannot hold
+the capture until the shared deadline. Images served by the site itself have
+no separate deadline: a first-party image that never loads still fails the
+capture.
 
 CSS animations and transitions are switched off before lazy loading and
 measuring. A zero `transition-duration` does not stop a transition that is

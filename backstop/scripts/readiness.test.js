@@ -1331,3 +1331,24 @@ test('transitions that are already running end before capture', async () => {
     assert.deepEqual([...pixels.data.subarray(offset, offset + 4)], [0, 128, 0, 255]);
   });
 });
+
+test('a stalled third-party image is recorded and captured at its deadline instead of failing the capture', async () => {
+  handle = (request, response) => {
+    if (request.url !== '/page') return false;
+    response.writeHead(200, { 'content-type': 'text/html' });
+    response.end(html('<img id="local" width="100" height="40" src="/local.svg"><img id="remote" width="100" height="40" src="https://images.example.test/stalled.svg"><div id="remote-background" style="width:100px;height:40px;background-image:url(https://images.example.test/background.svg)"></div>'));
+    return true;
+  };
+  const scenario = { label: 'stalled-third-party-image', url: `${origin}/page`, captureTimeout: 6000, thirdPartyImageTimeout: 1000 };
+  const started = Date.now();
+  await capture(scenario, async page => {
+    await ready(page, scenario, viewport);
+    assert.equal(await page.locator('#local').evaluate(image => image.complete && image.naturalWidth > 0), true);
+    assert.equal(await page.locator('#remote').evaluate(image => image.complete), false);
+  }, viewport, page => page.route('https://images.example.test/**', () => {}));
+  assert.ok(Date.now() - started < 6000, 'The stalled image must not hold the capture until the shared deadline');
+  const result = report(scenario.label);
+  assert.equal(result.outcome, 'ready');
+  assert.deepEqual(result.imageErrors.map(image => [image.element, image.thirdParty, /deadline/.test(image.error)]), [['remote', true, true], ['remote-background', true, true]]);
+  assert.equal(result.state.images.find(image => image.element === 'local').thirdParty, false);
+});

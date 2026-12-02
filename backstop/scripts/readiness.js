@@ -49,9 +49,12 @@ function save(page, details) {
   capture.finished = true;
   fs.mkdirSync(capture.directory, { recursive: true });
   const { directory, name, blocked, finished, stylesheets, frameResponses, ...diagnostic } = capture;
-  const imageErrors = (details.state?.images || []).filter(image => image.state === 'error').map(image => {
+  const imageErrors = (details.state?.images || []).filter(image => image.state === 'error' || image.state === 'timeout').map(image => {
+    if (image.state === 'timeout') {
+      return { element: image.element, source: image.source, thirdParty: true, error: 'Third-party image did not finish loading before its deadline' };
+    }
     const failure = capture.requests.findLast(request => request.url === safeUrl(image.source));
-    return { element: image.element, source: image.source, status: failure?.status, error: failure?.error || 'Image failed to load or decode' };
+    return { element: image.element, source: image.source, thirdParty: image.thirdParty, status: failure?.status, error: failure?.error || 'Image failed to load or decode' };
   });
   fs.writeFileSync(path.join(directory, `${name}.json`), JSON.stringify({ ...diagnostic, ...details, imageErrors }, redact, 2));
 }
@@ -318,7 +321,7 @@ async function contentIframeSnapshots(page) {
 }
 
 // Serializable browser function shared by polling and failure diagnostics.
-function snapshot(tableOfContentsOnly = false) {
+function snapshot({ tableOfContentsOnly = false, thirdPartyImageTimeout = 10000 } = {}) {
   const visible = element => element.getClientRects().length && getComputedStyle(element).visibility !== 'hidden';
   const describe = element => element.id || element.className?.baseVal || element.className || element.tagName;
   const box = element => {
@@ -358,11 +361,21 @@ function snapshot(tableOfContentsOnly = false) {
   if (tableOfContentsOnly) return tableOfContents;
   const cache = window.__backstopImageDecodes ||= new WeakMap();
   const backgrounds = window.__backstopBackgroundDecodes ||= new Map();
+  const now = performance.now();
+  // Images not served by the site under test. A stalled request to another
+  // host must not hold the capture until the shared deadline.
+  const thirdParty = source => {
+    try {
+      const url = new URL(source, document.baseURI);
+      return /^https?:$/.test(url.protocol) && url.hostname !== location.hostname;
+    } catch { return false; }
+  };
   const decode = (image, key, store) => {
     const source = image.currentSrc || image.src;
     let entry = store.get(key);
     if (!entry || entry.source !== source || entry.state === 'retry') {
-      entry = { source, state: 'loading' };
+      // Keep the time of the first attempt across decode retries of a source.
+      entry = { source, state: 'loading', since: entry?.source === source ? entry.since : now };
       store.set(key, entry);
       image.decode().then(() => { entry.state = image.naturalWidth > 0 ? 'ready' : 'error'; }, () => {
         // A responsive source can change during decode. Retry while the new
@@ -370,10 +383,16 @@ function snapshot(tableOfContentsOnly = false) {
         entry.state = image.complete ? 'error' : 'retry';
       });
     }
+    // First-party images keep waiting: a stalled one is a real problem and
+    // still fails at the capture deadline. A third-party image is recorded as
+    // a timeout and captured as it is.
+    if ((entry.state === 'loading' || entry.state === 'retry') && thirdParty(source) && now - entry.since >= thirdPartyImageTimeout) {
+      entry.state = 'timeout';
+    }
     return entry.state;
   };
   const images = [...document.images].filter(image => visible(image) && (image.currentSrc || image.getAttribute('src')?.trim())).map(image => ({
-    element: describe(image), source: image.currentSrc || image.src,
+    element: describe(image), source: image.currentSrc || image.src, thirdParty: thirdParty(image.currentSrc || image.src),
     fallbackSource: image.closest('picture') || image.hasAttribute('srcset') ? image.src : undefined,
     state: decode(image, image, cache), complete: image.complete,
     natural: [image.naturalWidth, image.naturalHeight], box: box(image),
@@ -389,7 +408,7 @@ function snapshot(tableOfContentsOnly = false) {
       entry = { image };
       backgrounds.set(video.poster, entry);
     }
-    images.push({ element: `${describe(video)}:poster`, source: video.poster,
+    images.push({ element: `${describe(video)}:poster`, source: video.poster, thirdParty: thirdParty(video.poster),
       state: decode(entry.image, entry.image, cache), box: box(video) });
   }
   for (const element of document.querySelectorAll('body *')) {
@@ -407,7 +426,7 @@ function snapshot(tableOfContentsOnly = false) {
           entry = { image };
           backgrounds.set(source, entry);
         }
-        images.push({ element: `${describe(element)}${pseudo || ''}`, source,
+        images.push({ element: `${describe(element)}${pseudo || ''}`, source, thirdParty: thirdParty(source),
           state: decode(entry.image, entry.image, cache), box: box(element),
           natural: [entry.image.naturalWidth, entry.image.naturalHeight] });
       }
@@ -434,7 +453,7 @@ function snapshot(tableOfContentsOnly = false) {
 }
 
 async function tableOfContents(page) {
-  while (!(await page.evaluate(snapshot, true)).every(toc => toc.ready)) {
+  while (!(await page.evaluate(snapshot, { tableOfContentsOnly: true })).every(toc => toc.ready)) {
     await page.waitForTimeout(200);
   }
 }
@@ -444,12 +463,13 @@ async function assets(page, scenario, stableFor = 1000) {
   let stableSince = Date.now();
   while (true) {
     await styles(page, scenario);
-    const state = await page.evaluate(snapshot);
+    const state = await page.evaluate(snapshot, { thirdPartyImageTimeout: scenario.thirdPartyImageTimeout ?? 10000 });
     if (state.tableaus.some(viz => viz.state === 'error' || viz.state === 'timeout')) throw new Error('Tableau failed to become interactive');
     if (state.fontErrors.length) throw new Error(`Fonts failed to load: ${state.fontErrors.join(', ')}`);
     // A confirmed failure is settled browser output for visual comparison.
     // Pending requests/decodes must still finish before measuring stable layout.
-    const ready = state.images.every(image => (image.state === 'ready' || image.state === 'error') && image.complete !== false) && state.tableaus.every(viz => viz.state === 'ready') && state.tableOfContents.every(toc => toc.ready) && state.fonts === 'loaded' && state.styles.every(style => style.ready);
+    // A third-party image past its deadline is settled even while loading.
+    const ready = state.images.every(image => ((image.state === 'ready' || image.state === 'error') && image.complete !== false) || image.state === 'timeout') && state.tableaus.every(viz => viz.state === 'ready') && state.tableOfContents.every(toc => toc.ready) && state.fonts === 'loaded' && state.styles.every(style => style.ready);
     const signature = JSON.stringify(state);
     if (!ready || signature !== lastSignature) stableSince = Date.now();
     lastSignature = signature;
