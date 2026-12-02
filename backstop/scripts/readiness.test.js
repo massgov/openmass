@@ -24,18 +24,25 @@ const footer = '<footer class="ma__footer-new"><div class="ma__footer-new__conta
 const html = (content = '', script = '') => `<!doctype html><html><head><link rel="stylesheet" href="/style.css"></head><body>${content}${footer}<script>${script}</script></body></html>`;
 
 beforeTests(async () => {
-  directory = fs.mkdtempSync(path.join(os.tmpdir(), 'backstop-readiness-'));
+  // Resolve symlinks (macOS /var is /private/var) so paths match process.cwd().
+  directory = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'backstop-readiness-')));
   server = http.createServer((request, response) => {
-    if (handle?.(request, response)) return;
-    if (request.url === '/style.css') {
-      response.writeHead(200, { 'content-type': 'text/css' });
-      response.end('body { margin: 0; font-family: sans-serif; } .banner { height: 100px; background: url(/background.svg) center/cover; }');
-    } else if (request.url.endsWith('.svg') || request.url === homepageNewsImagePath) {
-      response.writeHead(200, { 'content-type': 'image/svg+xml' });
-      response.end(svg);
-    } else {
-      response.writeHead(404);
-      response.end('Not found');
+    try {
+      if (handle?.(request, response)) return;
+      if (request.url === '/style.css') {
+        response.writeHead(200, { 'content-type': 'text/css' });
+        response.end('body { margin: 0; font-family: sans-serif; } .banner { height: 100px; background: url(/background.svg) center/cover; }');
+      } else if (request.url.endsWith('.svg') || request.url === homepageNewsImagePath) {
+        response.writeHead(200, { 'content-type': 'image/svg+xml' });
+        response.end(svg);
+      } else {
+        response.writeHead(404);
+        response.end('Not found');
+      }
+    } catch (error) {
+      // Answer instead of leaving the browser waiting until a test timeout.
+      if (!response.headersSent) response.writeHead(500, { 'content-type': 'text/plain' });
+      response.end(`Test server error: ${error.message}`);
     }
   });
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
@@ -85,8 +92,14 @@ function homepageNewsFixture(version = 'original') {
 function serveHomepageScripts(request, response) {
   const files = { '/jquery.js': '../../docroot/core/assets/vendor/jquery/jquery.min.js', '/settings.js': '../../docroot/core/misc/drupalSettingsLoader.js' };
   if (!files[request.url]) return false;
+  const file = path.join(__dirname, files[request.url]);
+  if (!fs.existsSync(file)) {
+    response.writeHead(500, { 'content-type': 'text/plain' });
+    response.end(`Missing ${files[request.url]}; run composer install first.`);
+    return true;
+  }
   response.writeHead(200, { 'content-type': 'application/javascript' });
-  response.end(fs.readFileSync(path.join(__dirname, files[request.url]), 'utf8'));
+  response.end(fs.readFileSync(file, 'utf8'));
   return true;
 }
 
