@@ -281,6 +281,9 @@ Run the controlled Chromium checks with:
 ddev exec node --test backstop/scripts/readiness.test.js
 ```
 
+They need `docroot/core` (run `composer install` first) and run on every pull
+request in the CircleCI `test_backstop_scripts` job.
+
 These cover delayed and lazy images, responsive image changes, stable repeated
 captures at desktop/mobile sizes, failed CSS/images, HTTP status handling, and
 both Tableau API generations. After changing capture behavior, review and

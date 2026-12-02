@@ -280,6 +280,35 @@ jobs:
       # Lint Twig
       - run: vendor/bin/twig-cs-fixer --level=notice lint docroot/themes/custom docroot/modules/custom --no-interaction
 
+  # Unit tests for the Backstop capture scripts in backstop/scripts. They run
+  # Chromium against a local server only and need docroot/core and the Node
+  # packages from the build workspace.
+  test_backstop_scripts:
+    working_directory: /tmp/code
+    docker:
+      - image: cimg/node:24.22.1-browsers
+        environment:
+          PUPPETEER_SKIP_DOWNLOAD: "true"
+    steps:
+      - attach_workspace: {at: /tmp}
+      - restore_cache:
+          name: Restore Playwright browser cache
+          keys:
+            - playwright-v1-{{ arch }}-{{ checksum "yarn.lock" }}
+      - run:
+          name: Install Playwright Chromium
+          command: ./node_modules/.bin/playwright install chromium
+      - save_cache:
+          name: Save Playwright browser cache
+          key: playwright-v1-{{ arch }}-{{ checksum "yarn.lock" }}
+          paths:
+            - ~/.cache/ms-playwright
+      - run:
+          name: Backstop readiness tests
+          command: mkdir -p /tmp/results && node --test --test-reporter=spec --test-reporter=junit --test-reporter-destination=stdout --test-reporter-destination=/tmp/results/backstop-scripts.xml backstop/scripts/readiness.test.js
+      - store_test_results:
+          path: /tmp/results
+
   # Runs the PHPUnit suite in DDEV, so CI takes PHP, the database image,
   # memcached and Selenium from .ddev/, the same as local development.
   test:
@@ -766,6 +795,11 @@ workflows:
               <<: *branch_ignore
       - test:
           name: test-phpunit
+          requires: [build]
+          filters:
+            branches:
+              <<: *branch_ignore
+      - test_backstop_scripts:
           requires: [build]
           filters:
             branches:
