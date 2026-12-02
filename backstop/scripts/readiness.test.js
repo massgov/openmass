@@ -209,7 +209,11 @@ test('warmup retries transient failures, rejects unexpected 404s, and accepts ex
 });
 
 test('authentication survives absolute redirects in warmup and browser navigation without reaching another origin', async () => {
-  const authorization = `Basic ${Buffer.from('fixture-user:fixture-pass').toString('base64')}`;
+  // Reserved URL characters must reach the server unchanged.
+  const credentials = { LOWER_ENVIR_AUTH_USER: 'fixture%40@user', LOWER_ENVIR_AUTH_PASS: 'fixture:%#/?pass' };
+  const authorization = `Basic ${Buffer.from(`${credentials.LOWER_ENVIR_AUTH_USER}:${credentials.LOWER_ENVIR_AUTH_PASS}`).toString('base64')}`;
+  const previous = Object.fromEntries(Object.keys(credentials).map(name => [name, process.env[name]]));
+  Object.assign(process.env, credentials);
   const authenticatedPaths = [];
   const foreignHeaders = [];
   const foreign = http.createServer((request, response) => {
@@ -228,9 +232,7 @@ test('authentication survives absolute redirects in warmup and browser navigatio
     return true;
   };
   try {
-    const url = new URL(`${origin}/auth-start`);
-    url.username = 'fixture-user'; url.password = 'fixture-pass';
-    const scenario = { label: 'protected-redirect', url: url.href, captureTimeout: 5000 };
+    const scenario = { label: 'protected-redirect', url: `${origin}/auth-start`, httpAuth: true, captureTimeout: 5000 };
     await capture(scenario, async page => {
       await ready(page, scenario, viewport);
       assert.equal(await page.locator('h1').textContent(), 'Protected content');
@@ -242,7 +244,14 @@ test('authentication survives absolute redirects in warmup and browser navigatio
     assert.ok(foreignHeaders.length);
     assert.ok(foreignHeaders.every(value => value === undefined), 'Credentials must stay scoped to their origin');
     assert.equal(report(scenario.label).outcome, 'ready');
-  } finally { await new Promise(resolve => foreign.close(resolve)); }
+    assert.doesNotMatch(JSON.stringify(report(scenario.label)), /fixture%40|fixture:%/);
+  } finally {
+    for (const [name, value] of Object.entries(previous)) {
+      if (value === undefined) delete process.env[name];
+      else process.env[name] = value;
+    }
+    await new Promise(resolve => foreign.close(resolve));
+  }
 });
 
 test('browser navigation is checked independently of warmup and can recover from a transient 500', async () => {
@@ -617,7 +626,7 @@ test('Backstop authentication reports missing protected-target credentials witho
   const env = { ...process.env };
   delete env.LOWER_ENVIR_AUTH_USER;
   delete env.LOWER_ENVIR_AUTH_PASS;
-  const script = `const config = require(${JSON.stringify(path.join(__dirname, '../backstop'))}); const url = new URL(config.scenarios[0].url); console.log(JSON.stringify({ host: url.hostname, user: url.username, pass: url.password }));`;
+  const script = `const config = require(${JSON.stringify(path.join(__dirname, '../backstop'))}); const url = new URL(config.scenarios[0].url); console.log(JSON.stringify({ host: url.hostname, user: url.username, pass: url.password, httpAuth: config.scenarios.every(s => s.httpAuth), config: JSON.stringify(config) }));`;
   const load = (target, values = {}) => promisify(execFile)(process.execPath, ['-e', script, '--', `--target=${target}`], { env: { ...env, ...values } });
   for (const values of [{}, { LOWER_ENVIR_AUTH_USER: 'private-fixture-user' }, { LOWER_ENVIR_AUTH_USER: '\"\"', LOWER_ENVIR_AUTH_PASS: 'private-fixture-pass' }]) {
     await assert.rejects(load('feature1', values), error => {
@@ -627,21 +636,35 @@ test('Backstop authentication reports missing protected-target credentials witho
       return true;
     });
   }
-  const { stdout } = await load('feature1', { LOWER_ENVIR_AUTH_USER: '\"fixture-user\"', LOWER_ENVIR_AUTH_PASS: "'fixture-pass'" });
-  assert.deepEqual(JSON.parse(stdout), { host: 'feature1.edit.mass.gov', user: 'fixture-user', pass: 'fixture-pass' });
-  const production = await load('prod');
-  assert.deepEqual(JSON.parse(production.stdout), { host: 'www.mass.gov', user: '', pass: '' });
+  // Protected targets carry only a flag. The values must not appear anywhere
+  // in the configuration, because Backstop copies scenario URLs to reports.
+  const { stdout } = await load('feature1', { LOWER_ENVIR_AUTH_USER: '\"private-fixture-user\"', LOWER_ENVIR_AUTH_PASS: "'private-fixture-pass'" });
+  const protectedTarget = JSON.parse(stdout);
+  assert.deepEqual({ ...protectedTarget, config: undefined }, { host: 'feature1.edit.mass.gov', user: '', pass: '', httpAuth: true, config: undefined });
+  assert.doesNotMatch(protectedTarget.config, /private-fixture/);
+  // Stage and production are public: no credentials are required or applied.
+  for (const [target, host] of [['test', 'stage.mass.gov'], ['prod', 'www.mass.gov']]) {
+    const { stdout: publicTarget } = await load(target);
+    assert.deepEqual({ ...JSON.parse(publicTarget), config: undefined }, { host, user: '', pass: '', httpAuth: false, config: undefined });
+  }
+  await assert.rejects(load('tugboat', {}).then(() => {}), /--tugboat must be specified/);
+  const embedded = promisify(execFile)(process.execPath, ['-e', script, '--', '--target=tugboat', '--tugboat=https://user:secret@preview.example.test'], { env });
+  await assert.rejects(embedded, error => {
+    assert.match(error.stderr, /Do not put credentials in Backstop URLs/);
+    assert.doesNotMatch(error.stderr, /secret/);
+    return true;
+  });
 });
 
-test('Backstop cachebusters preserve queries and decision-tree fragments, and credentials handle reserved characters', async () => {
+test('Backstop cachebusters preserve queries and decision-tree fragments without adding credentials to URLs', async () => {
   const script = `const config = require(${JSON.stringify(path.join(__dirname, '../backstop'))}); console.log(JSON.stringify(config.scenarios.filter(s => ['DecisionTreeBranch', 'OrgsUpcomingEvents'].includes(s.label)).map(s => ({ label: s.label, url: s.url }))));`;
   const { stdout } = await promisify(execFile)(process.execPath, ['-e', script, '--', '--target=feature1', '--cachebuster'], {
     env: { ...process.env, LOWER_ENVIR_AUTH_USER: 'fixture%40@user', LOWER_ENVIR_AUTH_PASS: 'fixture:%#/?pass' }
   });
   for (const scenario of JSON.parse(stdout)) {
     const url = new URL(scenario.url);
-    assert.equal(decodeURIComponent(url.username), 'fixture%40@user');
-    assert.equal(decodeURIComponent(url.password), 'fixture:%#/?pass');
+    assert.equal(url.username, '');
+    assert.equal(url.password, '');
     assert.equal(url.hostname, 'feature1.edit.mass.gov');
     assert.ok(url.searchParams.get('cachebuster'));
     if (scenario.label === 'DecisionTreeBranch') assert.equal(url.hash, '#s=125376');

@@ -20,37 +20,43 @@ const viewportArg = viewportConfig.length ? viewportConfig[0].replace('--viewpor
 
 const target = opts.length ? opts[0].replace('--target=', '') : 'prod';
 
-const scenarios = pages.map(function(page) {
-  let base = process.env.BASE_URL;
-  let auth = false;
-  let removeSelectors = [];
-
-  switch (target) {
-    case 'prod':
-      base = 'https://www.mass.gov';
-      break;
-    case 'local':
-      base = 'http://mass-web';
-      break;
-    case 'test':
-      auth = getAuth();
-      base = 'https://stage.mass.gov';
-      break;
-    case 'tugboat':
-      const opts = process.argv.filter(arg => arg.match(/^--tugboat=/))
-      if (opts.length < 1) {
-        throw '--tugboat must be specified with a preview URL if --target=tugboat is set.'
-      }
-      base = opts[0].replace('--tugboat=', '');
-      break;
-    default:
-      auth = getAuth();
-      base = `https://${target}.edit.mass.gov`;
+// Protected environments receive HTTP credentials in before.js through the
+// browser context. Scenarios only carry the httpAuth flag, never the values,
+// because Backstop copies scenario URLs into its reports.
+let base;
+let httpAuth = false;
+switch (target) {
+  case 'prod':
+    base = 'https://www.mass.gov';
+    break;
+  case 'local':
+    base = 'http://mass-web';
+    break;
+  case 'test':
+    // stage.mass.gov is exempt from the lower environment Basic Auth, see
+    // docroot/sites/default/settings.acquia.php.
+    base = 'https://stage.mass.gov';
+    break;
+  case 'tugboat': {
+    const tugboat = process.argv.filter(arg => arg.match(/^--tugboat=/))
+    if (tugboat.length < 1) {
+      throw '--tugboat must be specified with a preview URL if --target=tugboat is set.'
+    }
+    base = tugboat[0].replace('--tugboat=', '');
+    break;
   }
+  default:
+    // Fail before any capture when the credentials are missing.
+    require('./scripts/auth').credentials(target);
+    httpAuth = true;
+    base = `https://${target}.edit.mass.gov`;
+}
+
+const scenarios = pages.map(function(page) {
+  let removeSelectors = [];
   const url = new URL(`${base}${page.url}`);
-  if (auth) {
-    url.username = encodeURIComponent(auth.username);
-    url.password = encodeURIComponent(auth.password);
+  if (url.username || url.password) {
+    throw new Error('Do not put credentials in Backstop URLs; Backstop writes them to its reports. Use LOWER_ENVIR_AUTH_USER and LOWER_ENVIR_AUTH_PASS instead.');
   }
   if (withCache) url.searchParams.set('cachebuster', Math.random().toString(36).substring(7));
   if (page.screens !== undefined) {
@@ -96,26 +102,11 @@ const scenarios = pages.map(function(page) {
     // failures use the same reference filename as successful document captures.
     selectors: page.selectors?.length ? page.selectors : ['document'],
     url: url.href,
+    httpAuth,
     misMatchThreshold: 0.1,
     removeSelectors,
   }
 });
-
-function getAuth() {
-  // Trim leading and trailing quotes off of the auth variables.
-  // This works around docker-compose's handling of environment
-  // variables with quotes.
-  const variables = ['LOWER_ENVIR_AUTH_USER', 'LOWER_ENVIR_AUTH_PASS'];
-  const values = variables.map(name => (process.env[name] ?? '').replace(/(^["']|["']$)/g, ''));
-  const missing = variables.filter((name, index) => !values[index]);
-  if (missing.length) {
-    throw new Error(`Missing Backstop HTTP authentication for target "${target}": ${missing.join(', ')}. For ddev backstop, add these variables to .ddev/.env. See backstop/README.md.`);
-  }
-  return {
-    username: values[0],
-    password: values[1]
-  }
-}
 
 const viewports = [
   {

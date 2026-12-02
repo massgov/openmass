@@ -38,7 +38,7 @@ Existing query parameters and decision-tree fragments are preserved.
 
 ## Usage
 
-- For protected environments (`test`, `feature1`, etc.), add the HTTP Basic
+- For protected environments (`feature1`, `cd`, etc.), add the HTTP Basic
   credentials used by the browser login to the gitignored `.ddev/.env` file:
 
   ```dotenv
@@ -48,9 +48,13 @@ Existing query parameters and decision-tree fragments are preserved.
 
   `ddev backstop` reads this file on each run; no restart is required. Existing
   nonempty container environment values take precedence. These credentials are
-  separate from SSH keys configured by `ddev auth ssh`. Production references do not
-  require these credentials. If reference generation succeeded and the test
-  stopped on missing credentials, keep those references and rerun only the test.
+  separate from SSH keys configured by `ddev auth ssh`. Production (`prod`) and
+  stage (`test`) are public and do not use these credentials. If reference
+  generation succeeded and the test stopped on missing credentials, keep those
+  references and rerun only the test.
+  The credentials are applied to the browser context for the target origin only.
+  They are never added to scenario URLs, because Backstop copies those URLs into
+  `report.json` and the HTML report, which CircleCI stores as artifacts.
 - BackstopJS runs in DDEV's web container using the versions pinned in
   `package.json` and `yarn.lock`. Run `ddev yarn install --frozen-lockfile`
   before the first test. The `ddev backstop` command downloads the matching

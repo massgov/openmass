@@ -35,14 +35,11 @@ module.exports = async (page, scenario, viewport, isReference, browserContext, c
   }
 
   const url = new URL(isReference && scenario.referenceUrl || scenario.url);
-  if (url.username || url.password) {
-    // URL credentials can be dropped by an absolute redirect. Configure both
-    // browser navigation and its request client, scoped to this origin only.
-    await browserContext.setHTTPCredentials({
-      username: decodeURIComponent(url.username),
-      password: decodeURIComponent(url.password),
-      origin: url.origin
-    });
+  if (scenario.httpAuth) {
+    // Context credentials survive absolute redirects and also apply to the
+    // warmup request client. Scope them to the target origin only, and keep
+    // them out of the URL, which Backstop copies into its reports.
+    await browserContext.setHTTPCredentials({ ...require('./auth').credentials(url.hostname), origin: url.origin });
   }
   await browserContext.addCookies([
     {
