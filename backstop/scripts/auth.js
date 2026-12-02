@@ -15,4 +15,17 @@ function credentials(target) {
   return { username: values[0], password: values[1] };
 }
 
-module.exports = { credentials };
+// True when both variables are set, for targets where credentials are optional.
+function available() {
+  return variables.every(name => (process.env[name] ?? '').replace(/(^["']|["']$)/g, '') !== '');
+}
+
+// Basic credentials sent with the first request to the target origin. Some
+// environments answer unauthenticated clients with 503 instead of a 401
+// challenge, so waiting for a challenge is not enough.
+function authorization(target) {
+  const { username, password } = credentials(target);
+  return `Basic ${Buffer.from(`${username}:${password}`).toString('base64')}`;
+}
+
+module.exports = { credentials, available, authorization };

@@ -48,8 +48,10 @@ Existing query parameters and decision-tree fragments are preserved.
 
   `ddev backstop` reads this file on each run; no restart is required. Existing
   nonempty container environment values take precedence. These credentials are
-  separate from SSH keys configured by `ddev auth ssh`. Production (`prod`) and
-  stage (`test`) are public and do not use these credentials. If reference
+  separate from SSH keys configured by `ddev auth ssh`. Production (`prod`)
+  does not use these credentials. Stage (`test`) uses them when they are set:
+  Drupal does not ask for them there, but the edge answers unauthenticated
+  requests from CircleCI with 503. If reference
   generation succeeded and the test stopped on missing credentials, keep those
   references and rerun only the test.
   The credentials are applied to the browser context for the target origin only.
@@ -117,8 +119,11 @@ its configured `expectedStatus` (200 by default; the intentional 404 scenario
 sets 404). Warmup and actual browser navigation retry transient failures up to
 three times. Unexpected document 4xx responses and persistent document server
 errors fail capture.
-Protected targets use origin-scoped HTTP credentials for both browser navigation
-and warmup requests so same-origin redirects retain authentication.
+Protected targets send HTTP credentials with the first request to the target
+origin, for both browser navigation and warmup requests, because some
+environments answer with 503 instead of a 401 challenge. Credentials are never
+sent to other origins, and origin-scoped context credentials still answer 401
+challenges after same-origin redirects.
 
 `ready.js` has a shared 90-second deadline (`captureTimeout`, in milliseconds,
 can be overridden per scenario). Within that deadline it checks active linked

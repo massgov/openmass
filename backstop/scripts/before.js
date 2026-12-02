@@ -6,6 +6,11 @@ module.exports = async (page, scenario, viewport, isReference, browserContext, c
   require('./responsive-image-capture')(page);
   await page.addInitScript(require('./tableau-readiness'));
   if (scenario.label === 'Homepage') await page.addInitScript(require('./homepage-banner'));
+  const target = new URL(isReference && scenario.referenceUrl || scenario.url);
+  // Credentials go with the first request to the target origin and never to
+  // other origins. They are kept out of the URL, which Backstop copies into
+  // its reports.
+  const authorization = scenario.httpAuth ? require('./auth').authorization(target.hostname) : null;
   const banned = [
     'www.googletagmanager.com',
     'script.crazyegg.com',
@@ -32,6 +37,9 @@ module.exports = async (page, scenario, viewport, isReference, browserContext, c
       capture.blocked.add(url);
       return route.abort();
     }
+    if (authorization && new URL(url).origin === target.origin) {
+      return route.fallback({ headers: { ...route.request().headers(), authorization } });
+    }
     return route.fallback();
   });
 
@@ -39,11 +47,10 @@ module.exports = async (page, scenario, viewport, isReference, browserContext, c
     await browserContext.setExtraHTTPHeaders({ 'mass-bypass-rate-limit': process.env.MASS_BYPASS_RATE_LIMIT });
   }
 
-  const url = new URL(isReference && scenario.referenceUrl || scenario.url);
+  const url = target;
   if (scenario.httpAuth) {
-    // Context credentials survive absolute redirects and also apply to the
-    // warmup request client. Scope them to the target origin only, and keep
-    // them out of the URL, which Backstop copies into its reports.
+    // Context credentials also answer 401 challenges after redirects. Scope
+    // them to the target origin only.
     await browserContext.setHTTPCredentials({ ...require('./auth').credentials(url.hostname), origin: url.origin });
   }
   await browserContext.addCookies([
@@ -55,7 +62,7 @@ module.exports = async (page, scenario, viewport, isReference, browserContext, c
   ]);
 
   try {
-    await readiness.warmup(browserContext, url.href, scenario.expectedStatus ?? 200);
+    await readiness.warmup(browserContext, url.href, scenario.expectedStatus ?? 200, authorization ? { headers: { authorization } } : {});
   } catch (error) {
     readiness.save(page, { outcome: 'readiness-failure', stage: 'warmup', error: error.message });
     throw error;

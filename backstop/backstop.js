@@ -33,9 +33,12 @@ switch (target) {
     base = 'http://mass-web';
     break;
   case 'test':
-    // stage.mass.gov is exempt from the lower environment Basic Auth, see
-    // docroot/sites/default/settings.acquia.php.
+    // Drupal does not ask for Basic Auth on stage.mass.gov (see
+    // docroot/sites/default/settings.acquia.php), but the edge answers
+    // unauthenticated requests from CircleCI with 503. Send the credentials
+    // when they are configured; local runs without them still work.
     base = 'https://stage.mass.gov';
+    httpAuth = require('./scripts/auth').available();
     break;
   case 'tugboat': {
     const tugboat = process.argv.filter(arg => arg.match(/^--tugboat=/))

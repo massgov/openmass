@@ -131,12 +131,12 @@ async function thirdPartyWidget(page, scenario, type, condition) {
   }
 }
 
-async function warmup(context, url, expectedStatus = 200, { attempts = 3, delay = 1000, timeout = 15000 } = {}) {
+async function warmup(context, url, expectedStatus = 200, { attempts = 3, delay = 1000, timeout = 15000, headers } = {}) {
   for (let attempt = 1; attempt <= attempts; attempt++) {
     let status;
     let failure;
     try {
-      const response = await context.request.get(url, { timeout });
+      const response = await context.request.get(url, { timeout, headers });
       status = response.status();
       await response.dispose();
       if (status === expectedStatus) return;

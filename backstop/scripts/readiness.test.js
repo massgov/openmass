@@ -254,6 +254,48 @@ test('authentication survives absolute redirects in warmup and browser navigatio
   }
 });
 
+test('credentials go with the first request when the target answers 503 instead of a 401 challenge', async () => {
+  // stage.mass.gov answers unauthenticated CircleCI requests with 503.
+  const credentials = { LOWER_ENVIR_AUTH_USER: 'fixture-user', LOWER_ENVIR_AUTH_PASS: 'fixture-pass' };
+  const authorization = `Basic ${Buffer.from('fixture-user:fixture-pass').toString('base64')}`;
+  const previous = Object.fromEntries(Object.keys(credentials).map(name => [name, process.env[name]]));
+  Object.assign(process.env, credentials);
+  const seen = [];
+  const foreignHeaders = [];
+  const foreign = http.createServer((request, response) => {
+    foreignHeaders.push(request.headers.authorization);
+    response.writeHead(200, { 'content-type': 'image/svg+xml' }); response.end('<svg xmlns="http://www.w3.org/2000/svg" width="1" height="1"/>');
+  });
+  await new Promise(resolve => foreign.listen(0, '127.0.0.1', resolve));
+  handle = (request, response) => {
+    if (request.url !== '/edge-503') return false;
+    seen.push(request.headers.authorization === authorization);
+    if (request.headers.authorization !== authorization) { response.writeHead(503); response.end(); return true; }
+    response.writeHead(200, { 'content-type': 'text/html' });
+    response.end(html(`<h1>Stage content</h1><img alt="" src="http://127.0.0.1:${foreign.address().port}/pixel.svg">`));
+    return true;
+  };
+  try {
+    const scenario = { label: 'edge-503', url: `${origin}/edge-503`, httpAuth: true, captureTimeout: 5000 };
+    await capture(scenario, async page => {
+      await ready(page, scenario, viewport);
+      assert.equal(await page.locator('h1').textContent(), 'Stage content');
+    });
+    assert.ok(seen.length >= 2, 'Both warmup and browser navigation must reach the page');
+    assert.ok(seen.every(Boolean), 'Every request to the target origin must carry the credentials');
+    assert.ok(foreignHeaders.length, 'The page must load a resource from another origin');
+    assert.ok(foreignHeaders.every(value => value === undefined), 'Credentials must not reach another origin');
+    assert.equal(report(scenario.label).outcome, 'ready');
+    assert.doesNotMatch(JSON.stringify(report(scenario.label)), /fixture-pass|Basic /);
+  } finally {
+    for (const [name, value] of Object.entries(previous)) {
+      if (value === undefined) delete process.env[name];
+      else process.env[name] = value;
+    }
+    await new Promise(resolve => foreign.close(resolve));
+  }
+});
+
 test('browser navigation is checked independently of warmup and can recover from a transient 500', async () => {
   let requests = 0;
   handle = (request, response) => {
@@ -676,10 +718,18 @@ test('Backstop authentication reports missing protected-target credentials witho
   const protectedTarget = JSON.parse(stdout);
   assert.deepEqual({ ...protectedTarget, config: undefined }, { host: 'feature1.edit.mass.gov', user: '', pass: '', httpAuth: true, config: undefined });
   assert.doesNotMatch(protectedTarget.config, /private-fixture/);
-  // Stage and production are public: no credentials are required or applied.
+  // Production is public. Stage uses the credentials only when they are set,
+  // so local runs without them still work.
   for (const [target, host] of [['test', 'stage.mass.gov'], ['prod', 'www.mass.gov']]) {
     const { stdout: publicTarget } = await load(target);
     assert.deepEqual({ ...JSON.parse(publicTarget), config: undefined }, { host, user: '', pass: '', httpAuth: false, config: undefined });
+  }
+  const values = { LOWER_ENVIR_AUTH_USER: 'private-fixture-user', LOWER_ENVIR_AUTH_PASS: 'private-fixture-pass' };
+  for (const [target, host, httpAuth] of [['test', 'stage.mass.gov', true], ['prod', 'www.mass.gov', false]]) {
+    const { stdout: withCredentials } = await load(target, values);
+    const parsed = JSON.parse(withCredentials);
+    assert.deepEqual({ ...parsed, config: undefined }, { host, user: '', pass: '', httpAuth, config: undefined });
+    assert.doesNotMatch(parsed.config, /private-fixture/);
   }
   await assert.rejects(load('tugboat', {}).then(() => {}), /--tugboat must be specified/);
   const embedded = promisify(execFile)(process.execPath, ['-e', script, '--', '--target=tugboat', '--tugboat=https://user:secret@preview.example.test'], { env });
