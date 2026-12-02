@@ -148,11 +148,15 @@ async function navigation(page, scenario, { attempts = 3, delay = 1000 } = {}) {
   }
 }
 
-async function styles(page, scenario) {
+// Waits until every active linked stylesheet has loaded. timeout bounds one
+// call, so a caller that retries (the CI preflight) gets a real next attempt.
+async function styles(page, scenario, { timeout } = {}) {
   if (scenario.skipStylesheets) return;
   const signal = signalOf(page);
+  const deadline = timeout === undefined ? undefined : Date.now() + timeout;
   while (true) {
     check(signal);
+    if (deadline !== undefined && Date.now() >= deadline) throw timeoutError(`Stylesheets did not finish loading within ${timeout}ms`);
     const links = await page.evaluate(() => [...document.querySelectorAll('link[rel~="stylesheet"]')]
       .filter(link => !link.disabled && matchMedia(link.media || 'all').matches)
       .map(link => ({ url: link.href, sheet: !!link.sheet })));
@@ -191,10 +195,13 @@ async function homepageBanner(page) {
   const selection = await page.evaluate(() => window.__backstopHomepageBanner);
   if (selection.state === 'error') throw new Error(selection.error);
   await page.waitForFunction(() => {
-    const banner = document.querySelector('body.is-front #GUID935283478.ma__search-banner');
     const image = window.drupalSettings.homepage_background_images[0];
-    if (!banner) return false;
     const source = matchMedia('(min-width: 801px)').matches ? image.image_url : image.image_url_mobile;
+    const expected = new URL(source, document.baseURI).href;
+    // The banner that shows the selected image, whatever its generated ID.
+    const banner = [...document.querySelectorAll('body.is-front .ma__search-banner')]
+      .find(element => getComputedStyle(element).backgroundImage.includes(expected));
+    if (!banner) return false;
     const text = html => {
       const node = document.createElement('div');
       node.innerHTML = html || '';
@@ -202,8 +209,7 @@ async function homepageBanner(page) {
     };
     const creditLocation = banner.querySelector('.ma__banner-credit__image-name');
     const creditAuthor = banner.querySelector('.ma__banner-credit__image-author');
-    return getComputedStyle(banner).backgroundImage.includes(new URL(source, document.baseURI).href) &&
-      creditLocation && creditAuthor && text(creditLocation.innerHTML) === text(image.image_location) && text(creditAuthor.innerHTML) === text(image.image_credit);
+    return creditLocation && creditAuthor && text(creditLocation.innerHTML) === text(image.image_location) && text(creditAuthor.innerHTML) === text(image.image_credit);
   });
   check(signal);
   await page.evaluate(() => { window.__backstopHomepageBanner.state = 'ready'; });

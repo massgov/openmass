@@ -1,5 +1,7 @@
 // Runs before application scripts, including on references without readiness markers.
 module.exports = function installTableauReadiness() {
+  // Init scripts run in every frame. Leave the embedded Tableau documents alone.
+  if (window !== window.top) return;
   const mark = (element, status) => {
     const container = element && element.closest('.ma_tableau_container');
     if (container) container.dataset.tableauState = status;

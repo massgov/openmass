@@ -1460,3 +1460,38 @@ test('a timeout gets one more attempt on a reloaded page, and the abandoned atte
   assert.equal(report(scenario.label).outcome, 'readiness-failure');
   assert.equal(report(scenario.label).retries.length, 1);
 });
+
+test('a hanging stylesheet ends one stylesheet check at its timeout so the caller can retry', async () => {
+  let pending;
+  handle = (request, response) => {
+    if (request.url === '/page') { response.writeHead(200, { 'content-type': 'text/html' }); response.end('<!doctype html><html><head><link rel="stylesheet" href="/hanging.css"></head><body></body></html>'); return true; }
+    if (request.url === '/hanging.css') { pending = response; return true; }
+    return false;
+  };
+  const scenario = { label: 'hanging-stylesheet', url: `${origin}/page` };
+  try {
+    await capture(scenario, async page => {
+      const started = Date.now();
+      await assert.rejects(readiness.styles(page, scenario, { timeout: 500 }), error => error.name === 'TimeoutError' && /within 500ms/.test(error.message));
+      assert.ok(Date.now() - started < 3000);
+    });
+  } finally { pending?.end(); }
+});
+
+test('the Tableau readiness hook only instruments the top-level document', async () => {
+  handle = (request, response) => {
+    if (request.url === '/frame') { response.writeHead(200, { 'content-type': 'text/html' }); response.end('<!doctype html><p>Embedded</p>'); return true; }
+    if (request.url !== '/page') return false;
+    response.writeHead(200, { 'content-type': 'text/html' });
+    response.end(html('<iframe src="/frame"></iframe>'));
+    return true;
+  };
+  const scenario = { label: 'tableau-frames', url: `${origin}/page` };
+  await capture(scenario, async page => {
+    const frame = await (await page.locator('iframe').elementHandle()).contentFrame();
+    await frame.waitForLoadState('domcontentloaded');
+    const accessor = target => target.evaluate(() => typeof Object.getOwnPropertyDescriptor(window, 'tableau')?.get);
+    assert.equal(await accessor(page), 'function');
+    assert.equal(await accessor(frame), 'undefined');
+  });
+});

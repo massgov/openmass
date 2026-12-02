@@ -23,7 +23,7 @@ async function preflight() {
             const response = await page.goto(scenario.url, { waitUntil: 'domcontentloaded' });
             if (response.status() !== 200) throw new Error(`Representative page returned HTTP ${response.status()}`);
           });
-          await step('preflight stylesheets', () => readiness.styles(page, scenario));
+          await step('preflight stylesheets', () => readiness.styles(page, scenario, { timeout: 10000 }));
           consecutive++;
           if (consecutive === 2) return { consecutiveSuccessfulChecks: consecutive };
         } catch (error) {

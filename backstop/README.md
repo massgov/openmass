@@ -254,7 +254,9 @@ independent of provider challenges, poster changes, and playback. Regenerate
 references with this behavior before comparing.
 
 CircleCI runs a representative page and stylesheet preflight before reference
-and test jobs, requiring two consecutive successful checks. Run it locally with:
+and test jobs, requiring two consecutive successful checks out of six attempts.
+Each stylesheet check is limited to 10 seconds, so a hanging stylesheet uses up
+one attempt instead of the whole preflight. Run it locally with:
 
 ```bash
 ddev exec node backstop/scripts/preflight.js --target=local
