@@ -1,8 +1,13 @@
-// The embedded_full_width image for file UUID
-// e974845e-0c05-4922-9018-be0017198dd7, shared by all news items in captures.
-const image = {
-  path: '/files/styles/embedded_full_width/public/images/2026-11/familyusinglaptop_homepage_cropped.jpg?itok=WXoKykp5',
-  alt: 'A happy family gathered around an open laptop.'
+// Normalizes Homepage News & updates, which changes daily. Cards keep their
+// real markup; headlines, summaries and images are replaced by fixtures. The
+// image is served by before.js from backstop/fixtures, so captures do not
+// depend on a file or image style token on the target site.
+const path = require('node:path');
+
+const fixture = {
+  path: '/backstop-fixtures/homepage-news.svg',
+  file: path.join(__dirname, '../fixtures/homepage-news.svg'),
+  alt: 'Fixed news image for visual comparison.'
 };
 const items = [
   {
@@ -19,13 +24,17 @@ const items = [
   }
 ];
 
-module.exports = async function normalizeHomepageNews(page) {
-  await page.evaluate(({ image, items }) => {
-    if (!document.body.classList.contains('is-front')) return;
+// Returns { state, reason }. state is normalized, masked (an unexpected card
+// structure: every card is replaced by a fixed block), skipped (nothing to
+// normalize) or not-homepage. Editors can change the cards at any time, so a
+// structure change is reported in diagnostics instead of failing the capture.
+async function normalizeHomepageNews(page) {
+  return page.evaluate(({ image, items }) => {
+    if (!document.body.classList.contains('is-front')) return { state: 'not-homepage' };
     const section = document.getElementById('news--updates')?.closest('.ma__stacked-row__section');
-    if (!section) throw new Error('Homepage News & updates section was not found');
+    if (!section) return { state: 'skipped', reason: 'Homepage News & updates section was not found' };
     const columns = [...section.querySelectorAll('.ma__split-columns__container > .ma__split-columns__column')];
-    if (!columns.length) throw new Error('Homepage News & updates has no news items');
+    if (!columns.length) return { state: 'skipped', reason: 'Homepage News & updates has no news items' };
 
     const textNodes = (root, exclude = () => false) => {
       const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
@@ -39,6 +48,7 @@ module.exports = async function normalizeHomepageNews(page) {
     };
     // Validate every card before changing content. Retain the existing nodes,
     // including linked h3s, embedded-image wrappers and summary formatting.
+    let problem;
     const cards = columns.map((column, index) => {
       const card = column.querySelector(':scope > .ma__rich-text');
       const heading = card?.querySelector(':scope > h3');
@@ -49,13 +59,23 @@ module.exports = async function normalizeHomepageNews(page) {
       const title = link ? textNodes(link) : [];
       const summary = card && heading && wrapper ? textNodes(card, node => heading.contains(node) || wrapper.contains(node)) : [];
       if (images?.length !== 1 || !wrapper || !title.length || !summary.length) {
-        throw new Error(`Homepage news item ${index + 1} is missing the expected embedded image, linked h3, or summary`);
+        problem ||= `News item ${index + 1} is missing the expected embedded image, linked h3, or summary`;
       }
-      if (img.hasAttribute('srcset') || img.closest('picture')) {
-        throw new Error(`Homepage news item ${index + 1} has a new responsive image structure; update its capture fixture`);
+      else if (img.hasAttribute('srcset') || img.closest('picture')) {
+        problem ||= `News item ${index + 1} has a responsive image structure`;
       }
       return { img, title, summary };
     });
+    if (problem) {
+      // Fixed blocks keep the comparison stable without inspecting content.
+      columns.forEach(column => {
+        const mask = document.createElement('div');
+        mask.dataset.backstopNewsMask = 'true';
+        mask.style.cssText = 'all: initial; display: block; box-sizing: border-box; width: 100%; height: 320px; background: #ccc; border: 1px solid #aaa;';
+        column.replaceChildren(mask);
+      });
+      return { state: 'masked', reason: problem };
+    }
     // Distribute the fixture across existing text nodes so inline links and
     // emphasis still render text and remain part of the visual comparison.
     const replaceText = (nodes, value) => {
@@ -74,5 +94,9 @@ module.exports = async function normalizeHomepageNews(page) {
       replaceText(card.title, item.title);
       replaceText(card.summary, item.summary);
     });
-  }, { image, items });
-};
+    return { state: 'normalized' };
+  }, { image: { path: fixture.path, alt: fixture.alt }, items });
+}
+
+module.exports = normalizeHomepageNews;
+module.exports.fixture = fixture;

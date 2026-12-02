@@ -19,7 +19,7 @@ let handle;
 let directory;
 const viewport = { label: 'desktop', width: 800, height: 600 };
 const svg = '<svg xmlns="http://www.w3.org/2000/svg" width="800" height="200"><path fill="green" d="M0 0h400v200H0z"/><path fill="blue" d="M400 0h400v200H400z"/></svg>';
-const homepageNewsImagePath = '/files/styles/embedded_full_width/public/images/2026-11/familyusinglaptop_homepage_cropped.jpg?itok=WXoKykp5';
+const homepageNewsImagePath = require('./homepage-news').fixture.path;
 const footer = '<footer class="ma__footer-new"><div class="ma__footer-new__container"><div class="ma__footer-new__navlinks">Links</div><div class="ma__footer-new__copyright">Copyright</div><div class="ma__footer-new__logo">Logo</div></div></footer>';
 const html = (content = '', script = '') => `<!doctype html><html><head><link rel="stylesheet" href="/style.css"></head><body>${content}${footer}<script>${script}</script></body></html>`;
 
@@ -799,15 +799,9 @@ test('homepage content masks preserve real content on other pages', async () => 
 
 test('homepage news preserves DOM nodes, classes, links and responsive layout while normalizing reference and test content', async () => {
   let version = 'reference';
-  let imageLoaded = false;
   handle = (request, response) => {
-    if (request.url === homepageNewsImagePath) {
-      setTimeout(() => {
-        imageLoaded = true;
-        response.writeHead(200, { 'content-type': 'image/svg+xml' }); response.end(svg);
-      }, 300);
-      return true;
-    }
+    // The fixture image must come from the repository, not the target site.
+    if (request.url === homepageNewsImagePath) throw new Error('The fixture image was requested from the site');
     if (request.url !== '/page') return false;
     response.writeHead(200, { 'content-type': 'text/html' });
     response.end(html(`<style>
@@ -826,18 +820,16 @@ test('homepage news preserves DOM nodes, classes, links and responsive layout wh
     let previous;
     for (const isReference of [true, false]) {
       version = isReference ? 'reference' : 'test';
-      imageLoaded = false;
       const scenario = { label: 'homepage-news', url: `${origin}/page`, captureTimeout: 5000 };
       const screenshot = await capture(scenario, async page => {
         const before = await structure(page);
         await page.evaluate(() => { window.originalNewsNodes = [...document.querySelectorAll('.ma__stacked-row__section *')]; });
         await ready(page, scenario, size);
-        assert.ok(imageLoaded, 'The replacement image must finish loading before capture');
         assert.deepEqual(await structure(page), before);
         assert.equal(await page.evaluate(() => [...document.querySelectorAll('.ma__stacked-row__section *')].every((node, index) => node === window.originalNewsNodes[index])), true);
         const images = await page.locator('.ma__image').evaluateAll(images => images.map(image => ({ source: image.currentSrc, alt: image.alt, complete: image.complete, natural: image.naturalWidth })));
         assert.equal(images.length, 3);
-        assert.ok(images.every(image => image.source.endsWith(homepageNewsImagePath) && image.complete && image.natural > 0 && image.alt === 'A happy family gathered around an open laptop.'));
+        assert.ok(images.every(image => image.source === `${origin}${homepageNewsImagePath}` && image.complete && image.natural === 1600 && image.alt === 'Fixed news image for visual comparison.'));
         assert.equal(await page.locator('.ma__visually-hidden').first().textContent(), ' (external link)');
         assert.equal(await page.locator('.summary a').evaluateAll(links => links.every(link => link.textContent.trim())), true);
         const columns = await page.locator('.ma__split-columns__column').evaluateAll(columns => columns.map(column => ({ x: column.getBoundingClientRect().x, y: column.getBoundingClientRect().y })));
@@ -849,11 +841,12 @@ test('homepage news preserves DOM nodes, classes, links and responsive layout wh
       if (previous) assert.deepEqual(screenshot, previous, 'Different news content must produce the same fixture screenshot');
       previous = screenshot;
       assert.equal(report(scenario.label, size, isReference).outcome, 'ready');
+      assert.deepEqual(report(scenario.label, size, isReference).homepageNews, { state: 'normalized' });
     }
   }
 });
 
-test('missing homepage news structure fails instead of being rebuilt or hidden', async () => {
+test('an unexpected homepage news structure is masked or skipped with a diagnostic instead of failing', async () => {
   let content;
   handle = (request, response) => {
     if (request.url !== '/page') return false;
@@ -861,17 +854,31 @@ test('missing homepage news structure fails instead of being rebuilt or hidden',
     response.end(html(content, "document.body.classList.add('is-front');"));
     return true;
   };
-  for (const script of [
-    'document.querySelector(".ma__stacked-row__section").remove()',
-    'document.querySelector(".ma__image").remove()',
-    'document.querySelector("h3").remove()',
-    'document.querySelector(".ma__rich-text").lastChild.textContent = ""',
-    'document.querySelector(".ma__split-columns__container").replaceChildren()'
+  let previous;
+  for (const [script, state] of [
+    ['document.querySelector(".ma__image").remove()', 'masked'],
+    ['document.querySelector("h3").remove()', 'masked'],
+    ['document.querySelector(".ma__rich-text").lastChild.textContent = ""', 'masked'],
+    ['document.querySelector(".ma__stacked-row__section").remove()', 'skipped'],
+    ['document.querySelector(".ma__split-columns__container").replaceChildren()', 'skipped']
   ]) {
     content = homepageNewsFixture() + `<script>${script}</script>`;
     const scenario = { label: 'missing-homepage-news', url: `${origin}/page`, captureTimeout: 3000 };
-    await capture(scenario, page => assert.rejects(ready(page, scenario, viewport), /Readiness: homepage news/));
-    assert.equal(report(scenario.label).stage, 'homepage news');
+    const screenshot = await capture(scenario, async page => {
+      await ready(page, scenario, viewport);
+      assert.equal(await page.locator('[data-backstop-news-mask]').count(), state === 'masked' ? 3 : 0);
+      assert.equal(await page.locator('.news-title').count(), 0, 'Original headlines must not remain visible');
+      return page.screenshot({ fullPage: true });
+    });
+    const result = report(scenario.label);
+    assert.equal(result.outcome, 'ready');
+    assert.equal(result.homepageNews.state, state);
+    assert.ok(result.homepageNews.reason);
+    // Different broken structures produce the same masked capture.
+    if (state === 'masked') {
+      if (previous) assert.deepEqual(screenshot, previous);
+      previous = screenshot;
+    }
   }
 });
 

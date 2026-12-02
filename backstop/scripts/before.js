@@ -1,4 +1,5 @@
 const readiness = require('./readiness');
+const homepageNews = require('./homepage-news');
 
 module.exports = async (page, scenario, viewport, isReference, browserContext, config = {}) => {
   const capture = readiness.monitor(page, scenario, viewport, isReference, config);
@@ -19,6 +20,10 @@ module.exports = async (page, scenario, viewport, isReference, browserContext, c
   ];
   await page.route('**/*', (route) => {
     const url = route.request().url();
+    // The Homepage News & updates fixture image comes from the repository.
+    if (new URL(url).pathname === homepageNews.fixture.path) {
+      return route.fulfill({ path: homepageNews.fixture.file, contentType: 'image/svg+xml' });
+    }
     const matches = banned.filter(ban => url.includes(ban));
     // Load the player UI for its diagnostic check, but don't stream video.
     const videoMedia = route.request().resourceType() === 'media' &&

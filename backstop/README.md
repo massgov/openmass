@@ -174,14 +174,18 @@ regenerate references when the selected banner changes.
 
 Homepage News & updates keeps its real card markup, linked headings, image
 wrappers, formatting, and responsive CSS. Only headline/summary text and image
-URLs/alt text are normalized. Every card uses the `embedded_full_width` family
-image for file UUID `e974845e-0c05-4922-9018-be0017198dd7` on the target host.
-Fixed headlines and summaries of different lengths exercise text wrapping.
-The expected rich-text card structure is validated before normalization;
-missing images, linked headings, or summaries fail at the `homepage news`
-step. The replacement image must pass the normal image readiness checks.
-Other homepage rich text and all non-homepage content are left intact.
-Refresh homepage references when adopting this change from the gray boxes.
+URLs/alt text are normalized. Every card uses `backstop/fixtures/homepage-news.svg`,
+which the capture serves from the repository through request interception, so
+the comparison does not depend on a file or an image style token on the target
+site. Fixed headlines and summaries of different lengths exercise text wrapping.
+The expected rich-text card structure is validated before normalization. Editors
+can change these cards at any time, so an unexpected structure (a missing image,
+linked heading or summary, or a responsive image) does not fail the capture:
+every card is replaced by the same fixed block and diagnostics record
+`homepageNews: { state: "masked", reason }`. A missing section is recorded as
+`skipped`. Both also print a warning. Other homepage rich text and all
+non-homepage content are left intact. Refresh homepage references when adopting
+this change from the gray boxes.
 
 On pages with a JavaScript-generated table of contents, capture waits for every
 expected heading link and jump target. Collapsed mobile links are checked too.

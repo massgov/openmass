@@ -84,7 +84,9 @@ module.exports = async (page, scenario, viewport) => {
       });
     });
 
-    await step('homepage news', () => require('./homepage-news')(page));
+    const news = await step('homepage news', () => require('./homepage-news')(page));
+    if (news.state !== 'not-homepage') readiness.note(page, 'homepageNews', news);
+    if (news.state === 'masked' || news.state === 'skipped') console.warn(`[Homepage news] ${news.state}: ${news.reason}`);
     await step('lazy loading', () => readiness.scrollPage(page));
     await step('table of contents', () => readiness.tableOfContents(page));
     await step('video placeholders', () => readiness.videoPlayers(page));
