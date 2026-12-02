@@ -33,12 +33,14 @@ class MapHelperTest extends TestCase {
    */
   public function testMapLinkUrl(): void {
     $helper = new MapHelper(new Settings([]));
-    $address = [(object) [
-      'address_line1' => '24 Beacon St.',
-      'locality' => 'Boston',
-      'administrative_area' => 'MA',
-      'postal_code' => '02133',
-    ]];
+    $address = [
+      (object) [
+        'address_line1' => '24 Beacon St.',
+        'locality' => 'Boston',
+        'administrative_area' => 'MA',
+        'postal_code' => '02133',
+      ],
+    ];
 
     $url = $helper->getMapLinkUrl($address);
     $this->assertSame('https', parse_url($url, PHP_URL_SCHEME));
