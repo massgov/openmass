@@ -116,6 +116,21 @@ function note(page, key, value) {
   if (capture) capture[key] = value;
 }
 
+// Waits for a third-party widget that renders into the page itself. When it
+// does not finish within embedTimeout, the capture continues with the widget
+// as it is and the failure is listed in embedFailures.
+async function thirdPartyWidget(page, scenario, type, condition) {
+  const timeout = scenario.embedTimeout ?? 30000;
+  try {
+    await page.waitForFunction(condition, undefined, { timeout });
+  } catch (error) {
+    if (error.name !== 'TimeoutError') throw error;
+    const capture = captures.get(page);
+    capture?.embedFailures.push({ type, reason: `Did not finish within ${timeout}ms` });
+    console.warn(`[Embed] ${capture?.scenario}: ${type} did not finish within ${timeout}ms; captured as it is`);
+  }
+}
+
 async function warmup(context, url, expectedStatus = 200, { attempts = 3, delay = 1000, timeout = 15000 } = {}) {
   for (let attempt = 1; attempt <= attempts; attempt++) {
     let status;
@@ -414,7 +429,8 @@ async function contentIframeSnapshots(page, scenario = {}) {
         if (response?.status) await iframe.evaluate((element, status) => { element.dataset.backstopIframeStatus = status; }, String(response.status));
         if (response?.error) throw new Error(`Navigation failed (${response.error})`);
         // Capture a rendered 404 page as content so it appears in the visual
-        // comparison. Server errors and failed navigation still stop capture.
+        // comparison. Other errors stop this frame: a third-party frame becomes
+        // a placeholder below, a first-party frame fails the capture.
         if (response?.status >= 400 && response.status !== 404) throw new Error(`HTTP ${response.status}`);
         if ((response?.status >= 200 && (response.status < 300 || response.status === 404) && frame.url() !== 'about:blank') || await iframe.getAttribute('srcdoc') !== null) break;
         await page.waitForTimeout(100);
@@ -697,4 +713,4 @@ async function guard(page, scenario, action, { retries = scenario.captureRetries
   }
 }
 
-module.exports = { monitor, save, note, warmup, navigation, styles, scrollPage, homepageBanner, tableOfContents, videoPlayers, iframeResizing, tableauPlaceholders, tableauSnapshots, contentIframeSnapshots, snapshot, assets, guard };
+module.exports = { monitor, save, note, thirdPartyWidget, warmup, navigation, styles, scrollPage, homepageBanner, tableOfContents, videoPlayers, iframeResizing, tableauPlaceholders, tableauSnapshots, contentIframeSnapshots, snapshot, assets, guard };

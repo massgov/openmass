@@ -1244,7 +1244,7 @@ test('scrolling past feedback does not deadlock image-wrap captures, and intenti
   }
 });
 
-test('embed timeouts identify the specific readiness check', async () => {
+test('embed timeouts identify the specific readiness check, and a stuck Caspio widget is recorded instead', async () => {
   let content;
   handle = (request, response) => {
     if (request.url !== '/page') return false;
@@ -1252,15 +1252,17 @@ test('embed timeouts identify the specific readiness check', async () => {
     response.end(html(content));
     return true;
   };
-  for (const [markup, stage] of [
-    ['<div class="ma__caspio">Loading form</div>', 'Caspio embeds'],
-    ['<div class="csv-table">Loading CSV</div>', 'CSV tables']
-  ]) {
-    content = markup;
-    const scenario = { label: 'pending-embed', url: `${origin}/page`, captureTimeout: 700 };
-    await capture(scenario, page => assert.rejects(ready(page, scenario, viewport), new RegExp(`Readiness: ${stage}`)));
-    assert.equal(report(scenario.label).stage, stage);
-  }
+  content = '<div class="csv-table">Loading CSV</div>';
+  const scenario = { label: 'pending-embed', url: `${origin}/page`, captureTimeout: 700 };
+  await capture(scenario, page => assert.rejects(ready(page, scenario, viewport), /Readiness: CSV tables/));
+  assert.equal(report(scenario.label).stage, 'CSV tables');
+  // Caspio is a third-party service: the capture continues at embedTimeout.
+  content = '<div class="ma__caspio">Loading form</div>';
+  const caspio = { label: 'pending-caspio', url: `${origin}/page`, captureTimeout: 3000, embedTimeout: 500 };
+  await capture(caspio, page => ready(page, caspio, viewport));
+  const result = report(caspio.label);
+  assert.equal(result.outcome, 'ready');
+  assert.deepEqual(result.embedFailures, [{ type: 'caspio', reason: 'Did not finish within 500ms' }]);
 });
 
 test('TOC readiness waits for all generated links and targets on desktop and collapsed mobile, in reference and test captures', async () => {

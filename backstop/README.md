@@ -232,7 +232,9 @@ failure, an empty frame, or a frame that does not render within `embedTimeout`
 `embedFailures`, and the comparison continues. A frame served by the site under
 test still fails the capture in those cases. Intentionally blocked embeds remain
 excluded. The iFrame Resizer wait gives up on third-party frames after
-`embedTimeout` as well; a first-party frame keeps the capture waiting.
+`embedTimeout` as well; a first-party frame keeps the capture waiting. Caspio
+widgets, which render into the page itself, are captured as they are after
+`embedTimeout` and listed in `embedFailures`.
 
 Gravity Forms embeds (`.js-gf-iframe`) must show initialized fields with no
 visible loading spinner, and the iframe must resize to fit the form before its

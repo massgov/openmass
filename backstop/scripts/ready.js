@@ -92,8 +92,8 @@ module.exports = async (page, scenario, viewport) => {
     await step('video placeholders', () => readiness.videoPlayers(page));
 
     await step('embeds and page elements', async () => {
-      // Wait for Caspio embeds to finish loading.
-      await step('Caspio embeds', () => page.waitForFunction(() => document.querySelectorAll('.ma__caspio form').length === document.querySelectorAll('.ma__caspio').length));
+      // Wait for Caspio embeds (a third-party service) to finish loading.
+      await step('Caspio embeds', () => readiness.thirdPartyWidget(page, scenario, 'caspio', () => document.querySelectorAll('.ma__caspio form').length === document.querySelectorAll('.ma__caspio').length));
 
       // Wait for Papa.parse in the csv_field module to complete.
       await step('CSV tables', () => page.waitForFunction(() => document.querySelectorAll('.csv-table').length === 0));
