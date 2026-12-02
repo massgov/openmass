@@ -133,6 +133,11 @@ must still finish loading and decoding, and layout must stabilize. Broken
 images alone do not fail a comparison, including when both environments have
 the same broken image; only their visual differences affect the comparison.
 
+CSS animations and transitions are switched off before lazy loading and
+measuring. A zero `transition-duration` does not stop a transition that is
+already running, so `transition-property: none` is set as well. Every page
+screenshot is also taken with Playwright's `animations: 'disabled'`.
+
 Responsive images load and settle using their original markup at each test
 viewport. For the full-page screenshot only, the capture hook holds `picture`
 source media queries to their current match results, then restores the original

@@ -13,10 +13,12 @@ module.exports = async (page, scenario, viewport) => {
 
     await page.addStyleTag({
       content: `
-        /* Disable animations. */
+        /* Disable animations. A zero duration only affects transitions that
+           start later; removing the property also ends running transitions. */
         *, *::before, *::after {
           animation-duration: 0s !important;
           transition-duration: 0s !important;
+          transition-property: none !important;
         }
 
         /* Hide the focus-visible border around the mobile menu */

@@ -1311,3 +1311,23 @@ test('horizontal sticky navigation stays below the banner without covering conte
     assert.equal(nav.box[1], 180);
   }
 });
+
+test('transitions that are already running end before capture', async () => {
+  handle = (request, response) => {
+    if (request.url !== '/page') return false;
+    response.writeHead(200, { 'content-type': 'text/html' });
+    response.end(html('<div id="fade" style="width:200px;height:50px;background:rgb(0,128,0);opacity:0;transition:opacity 60s linear"></div>',
+      "requestAnimationFrame(() => requestAnimationFrame(() => { document.querySelector('#fade').style.opacity = '1'; }));"));
+    return true;
+  };
+  const scenario = { label: 'running-transition', url: `${origin}/page`, captureTimeout: 5000 };
+  await capture(scenario, async page => {
+    await page.waitForFunction(() => getComputedStyle(document.querySelector('#fade')).opacity > 0);
+    await ready(page, scenario, viewport);
+    assert.equal(await page.locator('#fade').evaluate(element => getComputedStyle(element).opacity), '1');
+    const pixels = PNG.sync.read(await page.screenshot({ fullPage: true }));
+    const box = await page.locator('#fade').boundingBox();
+    const offset = ((Math.round(box.y) + 10) * pixels.width + Math.round(box.x) + 10) * 4;
+    assert.deepEqual([...pixels.data.subarray(offset, offset + 4)], [0, 128, 0, 255]);
+  });
+});
