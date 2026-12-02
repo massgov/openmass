@@ -7,6 +7,56 @@ const transient = status => status === 408 || status === 429 || status >= 500;
 const pause = ms => new Promise(resolve => setTimeout(resolve, ms));
 const videoSelector = 'iframe[src*="player.vimeo.com/video/"], iframe[src*="youtube.com/embed/"], iframe[src*="youtube-nocookie.com/embed/"]';
 const contentIframeSelector = '.js-ma-responsive-iframe iframe, .ma__iframe__container iframe';
+const timeoutError = message => Object.assign(new Error(message), { name: 'TimeoutError' });
+// Only timeouts and network errors are retried. Deterministic failures (a
+// stylesheet error, an unexpected status after navigation retries) are not.
+const retryable = error => error?.name === 'TimeoutError' || /net::ERR_/.test(error?.message || '');
+
+// guard() aborts an attempt before it reloads the page for a retry. Loops and
+// steps check the signal so the abandoned attempt cannot touch the new page.
+function signalOf(target) {
+  const page = typeof target?.page === 'function' ? target.page() : target;
+  return captures.get(page)?.signal;
+}
+
+function check(signal) {
+  if (signal?.aborted) throw Object.assign(new Error('Readiness attempt was cancelled for a retry'), { name: 'CancelledError' });
+}
+
+function remaining(deadline) {
+  if (deadline === undefined) return {};
+  if (Date.now() >= deadline) throw timeoutError('Embedded content did not render before its deadline');
+  return { timeout: deadline - Date.now() };
+}
+
+// Serializable browser function: covers an element with a neutral box of the
+// same size, used for embeds whose content is not compared.
+function coverWithPlaceholder(element, { label, marker, icon = false }) {
+  const placeholder = document.createElement('div');
+  placeholder.dataset[marker] = 'true';
+  placeholder.setAttribute('role', 'img');
+  placeholder.setAttribute('aria-label', label);
+  placeholder.style.cssText = 'all: initial; position: absolute; left: 0; top: 0; box-sizing: border-box; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 12px; background: #eee; border: 1px solid #ccc; color: #555; font: 14px Arial, sans-serif; pointer-events: none; z-index: 1;';
+  if (icon) {
+    const triangle = document.createElement('span');
+    triangle.style.cssText = 'all: initial; width: 0; height: 0; border-top: 16px solid transparent; border-bottom: 16px solid transparent; border-left: 25px solid #555;';
+    placeholder.append(triangle);
+  }
+  placeholder.append(document.createTextNode(label));
+  element.parentElement.appendChild(placeholder);
+  const align = () => {
+    const rect = element.getBoundingClientRect();
+    placeholder.style.width = `${rect.width}px`;
+    placeholder.style.height = `${rect.height}px`;
+    placeholder.style.left = '0px';
+    placeholder.style.top = '0px';
+    const origin = placeholder.getBoundingClientRect();
+    placeholder.style.left = `${rect.left - origin.left}px`;
+    placeholder.style.top = `${rect.top - origin.top}px`;
+  };
+  new ResizeObserver(align).observe(element);
+  align();
+}
 
 function monitor(page, scenario, viewport, isReference, config = {}) {
   const capture = {
@@ -14,6 +64,7 @@ function monitor(page, scenario, viewport, isReference, config = {}) {
     url: safeUrl(isReference && scenario.referenceUrl || scenario.url),
     expectedStatus: scenario.expectedStatus ?? 200,
     requests: [], errors: [], blocked: new Set(), stylesheets: new Map(), frameResponses: new WeakMap(),
+    embedFailures: [], retries: [],
     directory: config.diagnosticsPath || path.resolve(__dirname, '../diagnostics'),
     name: `${isReference ? 'reference' : 'test'}-${scenario.label}-${viewport.label}`.replace(/[^a-zA-Z0-9_.-]/g, '_')
   };
@@ -48,7 +99,7 @@ function save(page, details) {
   if (!capture) return;
   capture.finished = true;
   fs.mkdirSync(capture.directory, { recursive: true });
-  const { directory, name, blocked, finished, stylesheets, frameResponses, ...diagnostic } = capture;
+  const { directory, name, blocked, finished, stylesheets, frameResponses, signal, ...diagnostic } = capture;
   const imageErrors = (details.state?.images || []).filter(image => image.state === 'error' || image.state === 'timeout').map(image => {
     if (image.state === 'timeout') {
       return { element: image.element, source: image.source, thirdParty: true, error: 'Third-party image did not finish loading before its deadline' };
@@ -57,6 +108,12 @@ function save(page, details) {
     return { element: image.element, source: image.source, thirdParty: image.thirdParty, status: failure?.status, error: failure?.error || 'Image failed to load or decode' };
   });
   fs.writeFileSync(path.join(directory, `${name}.json`), JSON.stringify({ ...diagnostic, ...details, imageErrors }, redact, 2));
+}
+
+// Adds a value to the capture diagnostics, e.g. the homepage news outcome.
+function note(page, key, value) {
+  const capture = captures.get(page);
+  if (capture) capture[key] = value;
 }
 
 async function warmup(context, url, expectedStatus = 200, { attempts = 3, delay = 1000, timeout = 15000 } = {}) {
@@ -93,7 +150,9 @@ async function navigation(page, scenario, { attempts = 3, delay = 1000 } = {}) {
 
 async function styles(page, scenario) {
   if (scenario.skipStylesheets) return;
+  const signal = signalOf(page);
   while (true) {
+    check(signal);
     const links = await page.evaluate(() => [...document.querySelectorAll('link[rel~="stylesheet"]')]
       .filter(link => !link.disabled && matchMedia(link.media || 'all').matches)
       .map(link => ({ url: link.href, sheet: !!link.sheet })));
@@ -112,7 +171,9 @@ async function styles(page, scenario) {
 async function scrollPage(page) {
   // Visit each viewport, rather than jumping to the footer and missing lazy
   // images/IntersectionObservers in the middle. Bound growing/infinite pages.
+  const signal = signalOf(page);
   for (let index = 0; index < 200; index++) {
+    check(signal);
     const bottom = await page.evaluate(() => {
       window.scrollBy(0, Math.max(100, innerHeight * 0.8));
       return scrollY + innerHeight >= document.documentElement.scrollHeight;
@@ -124,7 +185,9 @@ async function scrollPage(page) {
 }
 
 async function homepageBanner(page) {
-  await page.waitForFunction(() => ['selected', 'error'].includes(window.__backstopHomepageBanner?.state));
+  const signal = signalOf(page);
+  await page.waitForFunction(() => ['selected', 'ready', 'error'].includes(window.__backstopHomepageBanner?.state));
+  check(signal);
   const selection = await page.evaluate(() => window.__backstopHomepageBanner);
   if (selection.state === 'error') throw new Error(selection.error);
   await page.waitForFunction(() => {
@@ -142,18 +205,21 @@ async function homepageBanner(page) {
     return getComputedStyle(banner).backgroundImage.includes(new URL(source, document.baseURI).href) &&
       creditLocation && creditAuthor && text(creditLocation.innerHTML) === text(image.image_location) && text(creditAuthor.innerHTML) === text(image.image_credit);
   });
+  check(signal);
   await page.evaluate(() => { window.__backstopHomepageBanner.state = 'ready'; });
 }
 
 async function videoPlayers(page) {
   const capture = captures.get(page);
+  const signal = signalOf(page);
   let index = 0;
   for (const iframe of await page.locator(videoSelector).all()) {
+    check(signal);
     if (!await iframe.isVisible()) continue;
     if (await iframe.getAttribute('data-backstop-video-state') === 'placeholder') continue;
     index++;
     const source = safeUrl(await iframe.evaluate(element => element.src));
-    let check = 'unverified';
+    let playerCheck = 'unverified';
     let message;
     try {
       await iframe.scrollIntoViewIfNeeded();
@@ -164,7 +230,7 @@ async function videoPlayers(page) {
       if (response?.status >= 400) throw new Error(`HTTP ${response.status}`);
       await frame.getByRole('button', { name: /\b(play|pause)\b/i }).first().waitFor({ state: 'visible', timeout: 5000 });
       await frame.evaluate(() => document.querySelectorAll('video').forEach(video => video.pause()));
-      check = 'rendered';
+      playerCheck = 'rendered';
       message = 'Player controls rendered; playback was not tested';
       fs.mkdirSync(capture.directory, { recursive: true });
       await iframe.screenshot({ path: path.join(capture.directory, `${capture.name}-video-${index}.png`), timeout: 2000 }).catch(() => {});
@@ -172,45 +238,61 @@ async function videoPlayers(page) {
       const failure = capture.requests.findLast(request => request.url === source && request.status);
       message = failure ? `HTTP ${failure.status}` : error.name === 'TimeoutError' ? 'Player controls were not visible within 5 seconds' : safeMessage(error.message);
     }
-    const log = check === 'rendered' ? console.log : console.warn;
-    log(`[Video check] ${capture.scenario}: ${source} — ${check}: ${message}`);
+    check(signal);
+    const log = playerCheck === 'rendered' ? console.log : console.warn;
+    log(`[Video check] ${capture.scenario}: ${source} - ${playerCheck}: ${message}`);
     await iframe.evaluate((element, result) => {
-      element.dataset.backstopVideoCheck = result.check;
+      element.dataset.backstopVideoCheck = result.playerCheck;
       element.dataset.backstopVideoMessage = result.message;
-    }, { check, message });
+    }, { playerCheck, message });
+    if (await iframe.getAttribute('data-backstop-video-state') === 'placeholder') continue;
+    await iframe.evaluate(coverWithPlaceholder, { label: 'Video', marker: 'backstopVideoPlaceholder', icon: true });
+    // Keep the original frame and its layout; no provider content is needed.
     await iframe.evaluate(element => {
-      if (element.dataset.backstopVideoState === 'placeholder') return;
-      const placeholder = document.createElement('div');
-      placeholder.dataset.backstopVideoPlaceholder = 'true';
-      placeholder.setAttribute('role', 'img');
-      placeholder.setAttribute('aria-label', 'Video');
-      placeholder.style.cssText = 'all: initial; position: absolute; left: 0; top: 0; box-sizing: border-box; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 12px; background: #eee; border: 1px solid #ccc; color: #555; font: 14px Arial, sans-serif; pointer-events: none; z-index: 1;';
-      const icon = document.createElement('span');
-      icon.style.cssText = 'all: initial; width: 0; height: 0; border-top: 16px solid transparent; border-bottom: 16px solid transparent; border-left: 25px solid #555;';
-      placeholder.append(icon, document.createTextNode('Video'));
-      element.parentElement.appendChild(placeholder);
-      const align = () => {
-        const rect = element.getBoundingClientRect();
-        placeholder.style.width = `${rect.width}px`;
-        placeholder.style.height = `${rect.height}px`;
-        placeholder.style.left = '0px';
-        placeholder.style.top = '0px';
-        const origin = placeholder.getBoundingClientRect();
-        placeholder.style.left = `${rect.left - origin.left}px`;
-        placeholder.style.top = `${rect.top - origin.top}px`;
-      };
-      new ResizeObserver(align).observe(element);
-      align();
-      // Keep the original frame and its layout; no provider content is needed.
       element.style.setProperty('opacity', '0', 'important');
       element.dataset.backstopVideoState = 'placeholder';
     });
   }
 }
 
+// Tableau is a third-party embed. A visualization that reported an error or
+// made no progress is covered with a placeholder and listed in diagnostics,
+// instead of failing the whole capture. A failure message rendered by the site
+// itself (.ma_tableau_error) stays visible as page content.
+async function tableauPlaceholders(page) {
+  const capture = captures.get(page);
+  const failures = await page.evaluate(() => {
+    const visible = element => element.getClientRects().length && getComputedStyle(element).visibility !== 'hidden';
+    return [...document.querySelectorAll('.ma_tableau_container')].filter(visible).flatMap(container => {
+      if (container.dataset.backstopTableauState || container.querySelector('.ma_tableau_error')) return [];
+      const state = container.dataset.backstopTableauTimeout ? 'timeout' : container.dataset.tableauState;
+      if (state !== 'error' && state !== 'timeout') return [];
+      const embed = container.querySelector('iframe, tableau-viz, [data-tableau-url]');
+      const source = embed?.getAttribute('src') || embed?.dataset?.tableauUrl || '';
+      // Keep the container and its layout; hide the partial visualization.
+      [...container.children].forEach(child => child.style.setProperty('visibility', 'hidden', 'important'));
+      container.dataset.backstopTableauState = 'placeholder';
+      return [{ type: 'tableau', source, reason: state }];
+    });
+  });
+  // Covering changes what the selector matches, so always take the first.
+  const uncovered = page.locator('.ma_tableau_container[data-backstop-tableau-state="placeholder"]:not([data-backstop-tableau-covered])');
+  while (await uncovered.count()) {
+    await uncovered.first().evaluate(coverWithPlaceholder, { label: 'Tableau visualization unavailable', marker: 'backstopTableauPlaceholder' });
+    await uncovered.first().evaluate(element => { element.dataset.backstopTableauCovered = 'true'; });
+  }
+  for (const failure of failures) {
+    capture?.embedFailures.push({ ...failure, source: safeUrl(new URL(failure.source || page.url(), page.url()).href) });
+    console.warn(`[Embed] ${capture?.scenario}: Tableau ${failure.reason}; captured as a placeholder`);
+  }
+  return failures.length;
+}
+
 async function tableauSnapshots(page) {
-  const frames = page.locator('.ma_tableau_container iframe');
+  const signal = signalOf(page);
+  const frames = page.locator('.ma_tableau_container:not([data-backstop-tableau-state]) iframe');
   for (const iframe of await frames.all()) {
+    check(signal);
     if (!await iframe.isVisible() || await iframe.getAttribute('data-backstop-tableau-snapshot')) continue;
     await iframe.scrollIntoViewIfNeeded();
     const frame = await (await iframe.elementHandle()).contentFrame();
@@ -219,7 +301,8 @@ async function tableauSnapshots(page) {
   }
 }
 
-async function gravityForm(iframe, frame) {
+async function gravityForm(iframe, frame, deadline) {
+  const signal = signalOf(iframe);
   await iframe.evaluate(element => { element.dataset.backstopFormState = 'loading'; });
   await frame.waitForFunction(() => {
     const visible = element => element && element.getClientRects().length &&
@@ -229,20 +312,24 @@ async function gravityForm(iframe, frame) {
     return visible(wrapper) && visible(form) &&
       [...form.querySelectorAll('input:not([type="hidden"]), select, textarea, button')].some(visible) &&
       ![...document.querySelectorAll('.gform_ajax_spinner, .gform-loader, .gform-theme-spinner, [data-js="gform-loader"]')].some(visible);
-  });
+  }, undefined, remaining(deadline));
   // Gravity may reveal the form before iFrame Resizer's next height message.
   // Do not freeze a small loading frame and clip the initialized form below it.
   while (true) {
+    check(signal);
+    remaining(deadline);
     const contentHeight = await frame.evaluate(() => Math.max(document.body.scrollHeight, document.documentElement.scrollHeight));
     if (await iframe.evaluate(element => element.clientHeight) >= contentHeight - 2) break;
     await frame.waitForTimeout(100);
   }
+  check(signal);
   await iframe.evaluate(element => { element.dataset.backstopFormState = 'ready'; });
 }
 
-async function frameSnapshot(iframe, frame, containerSelector, marker) {
+async function frameSnapshot(iframe, frame, containerSelector, marker, deadline) {
   // External frames aren't part of our monitored document/CSS responses.
-  await assets(frame, { skipStylesheets: true }, 500);
+  await assets(frame, { skipStylesheets: true }, { stableFor: 500, deadline });
+  check(signalOf(iframe));
   await frame.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
   // Capture cross-origin content while visible: Chromium may omit it from
   // the full-page shot even when the embedded application has finished loading.
@@ -273,10 +360,33 @@ async function frameSnapshot(iframe, frame, containerSelector, marker) {
   }, { source: `data:image/png;base64,${bitmap.toString('base64')}`, containerSelector, marker });
 }
 
-async function contentIframeSnapshots(page) {
+// Waits for iFrame Resizer to size each responsive frame. Third-party frames
+// that never resize are left to contentIframeSnapshots() after embedTimeout,
+// which captures or covers them; a first-party frame keeps the capture waiting.
+async function iframeResizing(page, scenario = {}) {
+  const signal = signalOf(page);
+  const deadline = Date.now() + (scenario.embedTimeout ?? 30000);
+  while (true) {
+    check(signal);
+    const pending = await page.evaluate(() => [...document.querySelectorAll('.js-ma-responsive-iframe iframe[height=auto]')]
+      .filter(iframe => iframe.dataset.backstopVideoState !== 'placeholder')
+      .map(iframe => /^https?:/.test(iframe.src) && new URL(iframe.src).hostname !== location.hostname));
+    if (!pending.length || (Date.now() >= deadline && pending.every(external => external))) return;
+    await page.waitForTimeout(100);
+  }
+}
+
+// Content iframes from other hosts are third-party embeds: when one fails or
+// does not render within embedTimeout, it is covered with a placeholder and
+// listed in diagnostics. A frame served by the site under test still fails the
+// capture, as does any failure that is not caused by the embed.
+async function contentIframeSnapshots(page, scenario = {}) {
   let count = 0;
   const capture = captures.get(page);
+  const signal = signalOf(page);
+  const host = new URL(page.url()).hostname;
   for (const iframe of await page.locator(contentIframeSelector).all()) {
+    check(signal);
     if (!await iframe.isVisible() || await iframe.evaluate(element => element.matches('iframe[src*="vimeo.com/"], iframe[src*="youtube.com/"], iframe[src*="youtube-nocookie.com/"]') || !!element.closest('.ma_tableau_container'))) continue;
     count++;
     const source = await iframe.evaluate(element => element.src);
@@ -284,12 +394,16 @@ async function contentIframeSnapshots(page) {
       await iframe.evaluate(element => { element.dataset.backstopIframeState = 'blocked'; });
       continue;
     }
+    const external = /^https?:/.test(source) && new URL(source).hostname !== host;
+    const deadline = external ? Date.now() + (scenario.embedTimeout ?? 30000) : undefined;
     await iframe.evaluate(element => { element.dataset.backstopIframeState = 'loading'; });
     try {
       await iframe.scrollIntoViewIfNeeded();
       const frame = await (await iframe.elementHandle()).contentFrame();
       if (!frame) throw new Error('Frame was not attached');
       while (true) {
+        check(signal);
+        remaining(deadline);
         const response = capture.frameResponses.get(frame);
         if (response?.status) await iframe.evaluate((element, status) => { element.dataset.backstopIframeStatus = status; }, String(response.status));
         if (response?.error) throw new Error(`Navigation failed (${response.error})`);
@@ -304,17 +418,31 @@ async function contentIframeSnapshots(page) {
         return document.readyState === 'complete' && document.body &&
           ![...document.querySelectorAll('[aria-busy="true"], [role="progressbar"]')].some(visible) &&
           (document.body.innerText.trim().length > 0 || [...document.querySelectorAll('img[src], canvas, svg, video, input, button')].some(visible));
-      });
+      }, undefined, remaining(deadline));
       if (await iframe.evaluate(element => element.matches('.js-gf-iframe') && element.dataset.backstopIframeStatus !== '404')) {
-        await gravityForm(iframe, frame);
+        await gravityForm(iframe, frame, deadline);
       }
-      await frameSnapshot(iframe, frame, '.js-ma-responsive-iframe, .ma__iframe__container', 'backstopIframeSnapshot');
+      await frameSnapshot(iframe, frame, '.js-ma-responsive-iframe, .ma__iframe__container', 'backstopIframeSnapshot', deadline);
+      check(signal);
       await iframe.evaluate(element => {
         element.dataset.backstopIframeState = element.dataset.backstopIframeStatus === '404' ? 'error-page' : 'ready';
       });
     } catch (error) {
+      if (error.name === 'CancelledError') throw error;
+      const reason = safeMessage(error.message);
+      if (external && !page.isClosed()) {
+        await iframe.evaluate(coverWithPlaceholder, { label: 'Embedded content unavailable', marker: 'backstopIframePlaceholder' });
+        await iframe.evaluate((element, reason) => {
+          element.style.setProperty('opacity', '0', 'important');
+          element.dataset.backstopIframeState = 'unavailable';
+          element.dataset.backstopIframeReason = reason;
+        }, reason);
+        capture.embedFailures.push({ type: 'iframe', source: safeUrl(source), reason });
+        console.warn(`[Embed] ${capture.scenario}: ${safeUrl(source)} (${reason}); captured as a placeholder`);
+        continue;
+      }
       await iframe.evaluate(element => { element.dataset.backstopIframeState = 'error'; }).catch(() => {});
-      throw new Error(`Content iframe failed: ${safeUrl(source)} (${safeMessage(error.message)})`);
+      throw new Error(`Content iframe failed: ${safeUrl(source)} (${reason})`);
     }
   }
   return count;
@@ -433,8 +561,14 @@ function snapshot({ tableOfContentsOnly = false, thirdPartyImageTimeout = 10000 
       if (sources.length) banners.push({ element: `${describe(element)}${pseudo || ''}`, sources, box: box(element), size: style.backgroundSize, position: style.backgroundPosition });
     }
   }
+  // States: loading, ready, error (load error), timeout (no progress, marked
+  // by assets()), placeholder (covered after error or timeout) and site-error
+  // (the site rendered its own failure message, which stays visible).
   const tableaus = [...document.querySelectorAll('.ma_tableau_container')].filter(visible).map(element => ({
-    element: describe(element), state: element.querySelector('.ma_tableau_error') ? 'error' : element.dataset.tableauState || 'loading', box: box(element),
+    element: describe(element),
+    state: element.dataset.backstopTableauState || (element.querySelector('.ma_tableau_error') ? 'site-error'
+      : element.dataset.backstopTableauTimeout ? 'timeout' : element.dataset.tableauState || 'loading'),
+    box: box(element),
     snapshots: element.querySelectorAll('img[data-backstop-tableau-snapshot]').length
   }));
   return {
@@ -453,23 +587,45 @@ function snapshot({ tableOfContentsOnly = false, thirdPartyImageTimeout = 10000 
 }
 
 async function tableOfContents(page) {
+  const signal = signalOf(page);
   while (!(await page.evaluate(snapshot, { tableOfContentsOnly: true })).every(toc => toc.ready)) {
+    check(signal);
     await page.waitForTimeout(200);
   }
 }
 
-async function assets(page, scenario, stableFor = 1000) {
+async function assets(page, scenario, { stableFor = 1000, deadline } = {}) {
+  const signal = signalOf(page);
+  // Visualizations load one after another, so measure progress, not age.
+  const tableauTimeout = scenario.tableauTimeout ?? 30000;
   let lastSignature;
   let stableSince = Date.now();
+  let tableauProgress;
+  let tableauSince = Date.now();
   while (true) {
+    check(signal);
+    remaining(deadline);
     await styles(page, scenario);
     const state = await page.evaluate(snapshot, { thirdPartyImageTimeout: scenario.thirdPartyImageTimeout ?? 10000 });
-    if (state.tableaus.some(viz => viz.state === 'error' || viz.state === 'timeout')) throw new Error('Tableau failed to become interactive');
     if (state.fontErrors.length) throw new Error(`Fonts failed to load: ${state.fontErrors.join(', ')}`);
+    const progress = JSON.stringify(state.tableaus.map(viz => viz.state));
+    if (progress !== tableauProgress) {
+      tableauProgress = progress;
+      tableauSince = Date.now();
+    }
+    else if (state.tableaus.some(viz => viz.state === 'loading') && Date.now() - tableauSince >= tableauTimeout) {
+      // No visualization changed state for tableauTimeout: the rest are stuck.
+      await page.evaluate(() => document.querySelectorAll('.ma_tableau_container').forEach(container => {
+        if (!container.dataset.backstopTableauState && !container.querySelector('.ma_tableau_error') && (container.dataset.tableauState || 'loading') === 'loading') {
+          container.dataset.backstopTableauTimeout = 'true';
+        }
+      }));
+      continue;
+    }
     // A confirmed failure is settled browser output for visual comparison.
     // Pending requests/decodes must still finish before measuring stable layout.
     // A third-party image past its deadline is settled even while loading.
-    const ready = state.images.every(image => ((image.state === 'ready' || image.state === 'error') && image.complete !== false) || image.state === 'timeout') && state.tableaus.every(viz => viz.state === 'ready') && state.tableOfContents.every(toc => toc.ready) && state.fonts === 'loaded' && state.styles.every(style => style.ready);
+    const ready = state.images.every(image => ((image.state === 'ready' || image.state === 'error') && image.complete !== false) || image.state === 'timeout') && state.tableaus.every(viz => viz.state !== 'loading') && state.tableOfContents.every(toc => toc.ready) && state.fonts === 'loaded' && state.styles.every(style => style.ready);
     const signature = JSON.stringify(state);
     if (!ready || signature !== lastSignature) stableSince = Date.now();
     lastSignature = signature;
@@ -478,35 +634,61 @@ async function assets(page, scenario, stableFor = 1000) {
   }
 }
 
-async function guard(page, scenario, action) {
+// Runs a readiness action within the capture deadline. A timeout or network
+// error gets one more attempt on a reloaded page (captureRetries, default 1);
+// deterministic failures fail at once.
+async function guard(page, scenario, action, { retries = scenario.captureRetries ?? 1 } = {}) {
   const timeout = scenario.captureTimeout ?? 90000;
+  const capture = captures.get(page);
   page.setDefaultTimeout(timeout);
   page.setDefaultNavigationTimeout(Math.min(timeout, 30000));
-  let timer;
-  let stage = 'navigation';
-  const step = async (name, task) => { stage = name; return task(); };
-  try {
-    const state = await Promise.race([
-      action(step),
-      new Promise((resolve, reject) => { timer = setTimeout(() => reject(new Error(`Capture readiness exceeded ${timeout}ms`)), timeout); })
-    ]);
-    save(page, { outcome: 'ready', state });
-  } catch (error) {
-    // Browser errors can include credential-bearing URLs. Persist our own
-    // stage and sanitized state rather than SDK error stacks or DOM HTML.
-    let diagnosticTimer;
-    const state = await Promise.race([
-      page.evaluate(snapshot).catch(() => null),
-      new Promise(resolve => { diagnosticTimer = setTimeout(() => resolve(null), 2000); })
-    ]);
-    clearTimeout(diagnosticTimer);
-    save(page, { outcome: 'readiness-failure', stage, state, error: safeMessage(error.message) });
-    const capture = captures.get(page);
-    if (capture) await page.screenshot({ path: path.join(capture.directory, `${capture.name}.png`), timeout: 2000 }).catch(() => {});
-    throw new Error(`[Readiness: ${stage}] ${safeMessage(error.message)}`);
-  } finally {
-    clearTimeout(timer);
+  for (let attempt = 0; ; attempt++) {
+    let timer;
+    let stage = 'navigation';
+    const signal = { aborted: false };
+    if (capture) {
+      capture.signal = signal;
+      capture.embedFailures = [];
+    }
+    const step = async (name, task) => {
+      check(signal);
+      stage = name;
+      const result = await task();
+      check(signal);
+      return result;
+    };
+    try {
+      const state = await Promise.race([
+        action(step),
+        new Promise((resolve, reject) => { timer = setTimeout(() => reject(timeoutError(`Capture readiness exceeded ${timeout}ms`)), timeout); })
+      ]);
+      save(page, { outcome: 'ready', state });
+      return state;
+    } catch (error) {
+      // Stop the abandoned attempt before the page is reused.
+      signal.aborted = true;
+      clearTimeout(timer);
+      if (attempt < retries && retryable(error) && !page.isClosed()) {
+        const message = safeMessage(error.message);
+        capture?.retries.push({ stage, error: message });
+        console.warn(`[Readiness] ${scenario.label}: ${stage} failed (${message}); reloading for one more attempt`);
+        if (await page.reload({ waitUntil: 'domcontentloaded' }).then(() => true, () => false)) continue;
+      }
+      // Browser errors can include credential-bearing URLs. Persist our own
+      // stage and sanitized state rather than SDK error stacks or DOM HTML.
+      let diagnosticTimer;
+      const state = await Promise.race([
+        page.evaluate(snapshot).catch(() => null),
+        new Promise(resolve => { diagnosticTimer = setTimeout(() => resolve(null), 2000); })
+      ]);
+      clearTimeout(diagnosticTimer);
+      save(page, { outcome: 'readiness-failure', stage, state, error: safeMessage(error.message) });
+      if (capture) await page.screenshot({ path: path.join(capture.directory, `${capture.name}.png`), timeout: 2000 }).catch(() => {});
+      throw new Error(`[Readiness: ${stage}] ${safeMessage(error.message)}`);
+    } finally {
+      clearTimeout(timer);
+    }
   }
 }
 
-module.exports = { monitor, save, warmup, navigation, styles, scrollPage, homepageBanner, tableOfContents, videoPlayers, tableauSnapshots, contentIframeSnapshots, snapshot, assets, guard };
+module.exports = { monitor, save, note, warmup, navigation, styles, scrollPage, homepageBanner, tableOfContents, videoPlayers, iframeResizing, tableauPlaceholders, tableauSnapshots, contentIframeSnapshots, snapshot, assets, guard };

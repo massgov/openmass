@@ -553,7 +553,7 @@ test('v2 uses FirstInteractive even when there is no spinner and preserves the o
   assert.equal(report(scenario.label).state.tableaus[0].state, 'ready');
 });
 
-test('lazy v3 waits for every non-bubbling FirstInteractive event, and missing events time out', async () => {
+test('lazy v3 waits for every non-bubbling FirstInteractive event, and stuck visualizations become placeholders', async () => {
   let interactive = true;
   handle = (request, response) => {
     if (request.url !== '/page') return false;
@@ -576,9 +576,43 @@ test('lazy v3 waits for every non-bubbling FirstInteractive event, and missing e
   await capture(scenario, page => ready(page, scenario, viewport));
   assert.deepEqual(report(scenario.label).state.tableaus.map(viz => viz.state), ['ready', 'ready']);
   interactive = false;
-  scenario.captureTimeout = 1200;
-  await capture(scenario, page => assert.rejects(ready(page, scenario, viewport), /Capture readiness exceeded/));
-  assert.equal(report(scenario.label).outcome, 'readiness-failure');
+  scenario.tableauTimeout = 800;
+  await capture(scenario, async page => {
+    await ready(page, scenario, viewport);
+    assert.equal(await page.locator('[data-backstop-tableau-placeholder]').count(), 2);
+  });
+  const result = report(scenario.label);
+  assert.equal(result.outcome, 'ready');
+  assert.deepEqual(result.state.tableaus.map(viz => viz.state), ['placeholder', 'placeholder']);
+  assert.deepEqual(result.embedFailures.map(failure => [failure.type, failure.reason]), [['tableau', 'timeout'], ['tableau', 'timeout']]);
+});
+
+test('a Tableau load error becomes a placeholder, while a failure message rendered by the site stays visible', async () => {
+  handle = (request, response) => {
+    if (request.url !== '/page') return false;
+    response.writeHead(200, { 'content-type': 'text/html' });
+    response.end(html('<div id="broken" class="ma_tableau_container" style="width:300px;height:100px"><tableau-viz src="https://tableau.example.test/views/broken">Chart</tableau-viz></div>' +
+      '<div id="message" class="ma_tableau_container" style="width:300px;height:100px"><div class="ma_tableau_placeholder"><div class="ma_tableau_error">This visualization could not be loaded.</div></div></div>' +
+      '<div id="working" class="ma_tableau_container" style="width:300px;height:100px"><tableau-viz>Working</tableau-viz></div>', `
+      setTimeout(() => {
+        document.querySelector('#broken tableau-viz').dispatchEvent(new Event('vizloaderror'));
+        document.querySelector('#working tableau-viz').dispatchEvent(new Event('firstinteractive'));
+      }, 300);
+    `));
+    return true;
+  };
+  const scenario = { label: 'tableau-errors', url: `${origin}/page`, captureTimeout: 5000 };
+  await capture(scenario, async page => {
+    await ready(page, scenario, viewport);
+    const placeholder = page.locator('[data-backstop-tableau-placeholder]');
+    assert.equal(await placeholder.count(), 1);
+    assert.deepEqual(await placeholder.boundingBox(), await page.locator('#broken').boundingBox());
+    assert.equal(await page.locator('#message .ma_tableau_error').isVisible(), true);
+  });
+  const result = report(scenario.label);
+  assert.equal(result.outcome, 'ready');
+  assert.deepEqual(result.state.tableaus.map(viz => viz.state), ['placeholder', 'site-error', 'ready']);
+  assert.deepEqual(result.embedFailures, [{ type: 'tableau', source: 'https://tableau.example.test/views/broken', reason: 'error' }]);
 });
 
 test('removing a Tableau placeholder during a failed token fetch does not stop the next visualization loading', async () => {
@@ -954,7 +988,7 @@ test('full-page captures include real cross-origin Tableau pixels without changi
   assert.deepEqual(report(scenario.label).state.tableaus.map(viz => viz.snapshots), [1, 1]);
 });
 
-test('regular content iframe server and network failures are reported instead of captured as blank content', async () => {
+test('third-party iframe server and network failures become placeholders listed in diagnostics', async () => {
   handle = (request, response) => {
     if (request.url !== '/page') return false;
     response.writeHead(200, { 'content-type': 'text/html' });
@@ -964,16 +998,39 @@ test('regular content iframe server and network failures are reported instead of
   const scenario = { label: 'failed-iframe', url: `${origin}/page`, captureTimeout: 5000 };
   for (const status of [500, 'abort']) {
     await capture(scenario, async page => {
-      await assert.rejects(ready(page, scenario, viewport), status === 'abort' ? /Navigation failed/ : new RegExp(`HTTP ${status}`));
+      await ready(page, scenario, viewport);
       assert.equal(await page.locator('img[data-backstop-iframe-snapshot]').count(), 0);
+      assert.deepEqual(await page.locator('[data-backstop-iframe-placeholder]').boundingBox(), await page.locator('iframe').boundingBox());
     }, viewport, page => page.route('https://frames.example.test/**', route => status === 'abort'
       ? route.abort('failed') : route.fulfill({ status, contentType: 'text/html', body: '<h1>Unavailable</h1>' })));
     const result = report(scenario.label);
-    assert.equal(result.outcome, 'readiness-failure');
-    assert.equal(result.stage, 'content iframes');
-    assert.equal(result.state.iframes[0].state, 'error');
+    assert.equal(result.outcome, 'ready');
+    assert.equal(result.state.iframes[0].state, 'unavailable');
     if (status !== 'abort') assert.equal(result.state.iframes[0].status, String(status));
+    assert.equal(result.embedFailures.length, 1);
+    assert.equal(result.embedFailures[0].source, 'https://frames.example.test/document');
+    assert.match(result.embedFailures[0].reason, status === 'abort' ? /Navigation failed/ : new RegExp(`HTTP ${status}`));
   }
+});
+
+test('a failing iframe served by the site under test still fails the capture', async () => {
+  handle = (request, response) => {
+    if (request.url === '/frame') { response.writeHead(500, { 'content-type': 'text/html' }); response.end('<h1>Server error</h1>'); return true; }
+    if (request.url !== '/page') return false;
+    response.writeHead(200, { 'content-type': 'text/html' });
+    response.end(html('<div class="ma__iframe__container js-ma-responsive-iframe"><iframe title="Own page" width="300" height="200" src="/frame"></iframe></div>'));
+    return true;
+  };
+  const scenario = { label: 'failed-first-party-iframe', url: `${origin}/page`, captureTimeout: 5000 };
+  await capture(scenario, async page => {
+    await assert.rejects(ready(page, scenario, viewport), /Content iframe failed: .*HTTP 500/);
+    assert.equal(await page.locator('[data-backstop-iframe-placeholder]').count(), 0);
+  });
+  const result = report(scenario.label);
+  assert.equal(result.outcome, 'readiness-failure');
+  assert.equal(result.stage, 'content iframes');
+  assert.equal(result.state.iframes[0].state, 'error');
+  assert.deepEqual(result.retries, [], 'A deterministic failure is not retried');
 });
 
 test('a rendered iframe 404 page appears in both reference and test screenshots', async () => {
@@ -1090,32 +1147,41 @@ test('Gravity Forms waits for visible initialized fields and iframe resizing bef
   assert.equal(report(scenario.label).state.iframes[0].formState, 'ready');
 });
 
-test('a Gravity form that never initializes remains a readiness failure', async () => {
+test('a third-party Gravity form that never initializes becomes a placeholder at its deadline', async () => {
   handle = (request, response) => {
     if (request.url !== '/page') return false;
     response.writeHead(200, { 'content-type': 'text/html' });
     response.end(html('<div class="js-ma-responsive-iframe"><iframe class="js-gf-iframe" width="300" height="200" src="https://frames.example.test/gravity"></iframe></div>'));
     return true;
   };
-  const scenario = { label: 'pending-gravity', url: `${origin}/page`, captureTimeout: 3500 };
+  const scenario = { label: 'pending-gravity', url: `${origin}/page`, captureTimeout: 5000, embedTimeout: 1500 };
   await capture(scenario, async page => {
-    await assert.rejects(ready(page, scenario, viewport), /Readiness: content iframes/);
+    await ready(page, scenario, viewport);
     assert.equal(await page.locator('img[data-backstop-iframe-snapshot]').count(), 0);
+    assert.equal(await page.locator('[data-backstop-iframe-placeholder]').count(), 1);
   }, viewport, page => page.route('https://frames.example.test/**', route => route.fulfill({ contentType: 'text/html', body: '<!doctype html>Loading form<div class="gform_wrapper" style="display:none"><form><input></form></div>' })));
-  assert.equal(report(scenario.label).state.iframes[0].formState, 'loading');
+  const result = report(scenario.label);
+  assert.equal(result.outcome, 'ready');
+  assert.equal(result.state.iframes[0].formState, 'loading');
+  assert.equal(result.state.iframes[0].state, 'unavailable');
+  assert.match(result.embedFailures[0].reason, /deadline|Timeout/);
 });
 
-test('an empty successful iframe does not pass readiness', async () => {
+test('an empty successful third-party iframe is not captured as content', async () => {
   handle = (request, response) => {
     if (request.url !== '/page') return false;
     response.writeHead(200, { 'content-type': 'text/html' });
     response.end(html('<div class="js-ma-responsive-iframe"><iframe width="300" height="200" src="https://frames.example.test/empty"></iframe></div>'));
     return true;
   };
-  const scenario = { label: 'empty-iframe', url: `${origin}/page`, captureTimeout: 2300 };
-  await capture(scenario, page => assert.rejects(ready(page, scenario, viewport), /Readiness: content iframes/), viewport,
-    page => page.route('https://frames.example.test/**', route => route.fulfill({ contentType: 'text/html', body: '<body></body>' })));
-  assert.equal(report(scenario.label).outcome, 'readiness-failure');
+  const scenario = { label: 'empty-iframe', url: `${origin}/page`, captureTimeout: 4000, embedTimeout: 1000 };
+  await capture(scenario, async page => {
+    await ready(page, scenario, viewport);
+    assert.equal(await page.locator('img[data-backstop-iframe-snapshot]').count(), 0);
+    assert.equal(await page.locator('[data-backstop-iframe-placeholder]').count(), 1);
+  }, viewport, page => page.route('https://frames.example.test/**', route => route.fulfill({ contentType: 'text/html', body: '<body></body>' })));
+  assert.equal(report(scenario.label).outcome, 'ready');
+  assert.equal(report(scenario.label).state.iframes[0].state, 'unavailable');
 });
 
 test('empty image sources are skipped even though the browser resolves image.src to the document URL', async () => {
@@ -1351,4 +1417,39 @@ test('a stalled third-party image is recorded and captured at its deadline inste
   assert.equal(result.outcome, 'ready');
   assert.deepEqual(result.imageErrors.map(image => [image.element, image.thirdParty, /deadline/.test(image.error)]), [['remote', true, true], ['remote-background', true, true]]);
   assert.equal(result.state.images.find(image => image.element === 'local').thirdParty, false);
+});
+
+test('a timeout gets one more attempt on a reloaded page, and the abandoned attempt stops', async () => {
+  let requests = 0;
+  handle = (request, response) => {
+    if (request.url !== '/page') return false;
+    requests++;
+    response.writeHead(200, { 'content-type': 'text/html' });
+    // Request 1 is the warmup. The first browser document never finishes its
+    // CSV table; the reloaded one does.
+    response.end(html(requests <= 2 ? '<div class="csv-table">Loading CSV</div>' : '<p>Loaded</p>'));
+    return true;
+  };
+  const scenario = { label: 'retried-capture', url: `${origin}/page`, captureTimeout: 1500 };
+  await capture(scenario, async page => {
+    await ready(page, scenario, viewport);
+    assert.equal(await page.locator('p').textContent(), 'Loaded');
+  });
+  assert.equal(requests, 3);
+  const result = report(scenario.label);
+  assert.equal(result.outcome, 'ready');
+  assert.deepEqual(result.retries.map(retry => retry.stage), ['CSV tables']);
+  // A persistent timeout still fails after the second attempt.
+  requests = 0;
+  handle = (request, response) => {
+    if (request.url !== '/page') return false;
+    requests++;
+    response.writeHead(200, { 'content-type': 'text/html' });
+    response.end(html('<div class="csv-table">Loading CSV</div>'));
+    return true;
+  };
+  await capture(scenario, page => assert.rejects(ready(page, scenario, viewport), /Readiness: CSV tables/));
+  assert.equal(requests, 3);
+  assert.equal(report(scenario.label).outcome, 'readiness-failure');
+  assert.equal(report(scenario.label).retries.length, 1);
 });

@@ -124,7 +124,11 @@ and warmup requests so same-origin redirects retain authentication.
 can be overridden per scenario). Within that deadline it checks active linked
 stylesheets, visits each viewport to trigger lazy content, returns to the top,
 and waits for image decoding, fonts, Tableau readiness, and one second of stable
-image geometry and page height. CSS background images and pseudo-elements are
+image geometry and page height. A capture that times out or hits a network error
+gets one more attempt on a reloaded page (`captureRetries`, default 1), listed
+under `retries` in diagnostics. Deterministic failures, such as a failed
+stylesheet or an unexpected document status after the navigation retries, fail
+at once and are not retried. CSS background images and pseudo-elements are
 included. Image crop styles are preserved. Downloaded documents are excluded
 from visual scenarios because Chromium's PDF viewer is not reliable here.
 Confirmed image load or decode failures count as settled images and retain the
@@ -190,10 +194,19 @@ Horizontal sticky navigation stays in normal flow below its banner during
 capture, including after lazy-loading scrolls. Its geometry is included in the
 layout stability check so it cannot float over the page content.
 
-Tableau containers expose `data-tableau-state` as `loading`, `ready`, `error`, or
-`timeout`. The test hooks also observe public Tableau readiness callbacks/events
-on environments running older application code. A missing spinner is never used
-as proof that a visualization is ready.
+The test hooks mark each Tableau container from the public readiness callbacks
+and events of both Tableau API versions (`onFirstInteractive`,
+`firstinteractive` and `vizloaderror`), so the site needs no test-only code. A
+missing spinner is never used as proof that a visualization is ready.
+
+Tableau is a third-party embed. A visualization that reports a load error, or
+that is still loading when no visualization has changed state for
+`tableauTimeout` (30 seconds by default), is covered with a fixed placeholder of
+the same size and listed in `embedFailures` instead of failing the capture. The
+timer measures progress, so a page that loads its charts one after another is
+not cut short. A failure message rendered by the site itself
+(`.ma_tableau_error`, for example when the token endpoint fails) stays visible
+and is compared as page content.
 
 After Tableau becomes interactive, Backstop captures each visible visualization
 iframe while it is in view and overlays that bitmap for the final full-page
@@ -209,14 +222,20 @@ HTTP 404 error pages are captured. Backstop waits for their document, images,
 fonts, and visible busy indicators, then preserves the rendered frame using
 the same capture method. A 404 page appears as received inside the full-page
 screenshot, with its HTTP status and `error-page` state retained in diagnostics.
-Other HTTP errors, network failures, and empty frames remain readiness failures.
-Intentionally blocked embeds remain excluded.
+Frames from other hosts are third-party embeds: another HTTP error, a network
+failure, an empty frame, or a frame that does not render within `embedTimeout`
+(30 seconds by default) is covered with a fixed placeholder and listed in
+`embedFailures`, and the comparison continues. A frame served by the site under
+test still fails the capture in those cases. Intentionally blocked embeds remain
+excluded. The iFrame Resizer wait gives up on third-party frames after
+`embedTimeout` as well; a first-party frame keeps the capture waiting.
 
 Gravity Forms embeds (`.js-gf-iframe`) must show initialized fields with no
 visible loading spinner, and the iframe must resize to fit the form before its
 bitmap is captured. Diagnostics include `formState`. Snapshot alignment is
 measured after bitmap decoding so embed-triggered scrolling cannot move the
-form over the page header.
+form over the page header. A third-party form that does not initialize within
+`embedTimeout` becomes a placeholder.
 
 Vimeo and YouTube iframe areas receive the same fixed Video placeholder in
 reference and test captures, preserving the original dimensions. Before masking
@@ -241,7 +260,9 @@ Each capture writes a JSON file under `backstop/diagnostics/` with document
 status, failed requests, image URLs and dimensions, background crop styles,
 and Tableau states. The `imageErrors` list records confirmed image failures,
 including the affected element, URL, and HTTP status when available; these are
-informational and do not cause engine errors. Readiness failures also save a
+informational and do not cause engine errors. `embedFailures` lists third-party
+embeds that were captured as placeholders, with the reason, and `retries` lists
+attempts that were repeated after a timeout. Readiness failures also save a
 diagnostic screenshot and appear as engine errors in Backstop rather than
 ordinary visual differences.
 Intentionally blocked third-party requests are excluded from failed-request

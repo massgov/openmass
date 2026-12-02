@@ -97,7 +97,7 @@ module.exports = async (page, scenario, viewport) => {
       await step('CSV tables', () => page.waitForFunction(() => document.querySelectorAll('.csv-table').length === 0));
 
       // Wait for iFrame resizer.
-      await step('iframe resizing', () => page.waitForFunction(() => [...document.querySelectorAll('.js-ma-responsive-iframe iframe[height=auto]')].every(iframe => iframe.dataset.backstopVideoState === 'placeholder')));
+      await step('iframe resizing', () => readiness.iframeResizing(page, scenario));
 
       switch (scenario.label) {
         case 'InfoDetails1':
@@ -150,9 +150,11 @@ module.exports = async (page, scenario, viewport) => {
     // banner parallax/crops. Always settle at the capture's starting position.
     await step('capture position', () => resetCapturePosition(page, viewport));
     const state = await step('images, fonts, Tableau and layout', () => readiness.assets(page, scenario));
-    const iframeCount = await step('content iframes', () => readiness.contentIframeSnapshots(page));
+    // Failed third-party embeds become placeholders listed in diagnostics.
+    await step('unavailable Tableau embeds', () => readiness.tableauPlaceholders(page));
+    const iframeCount = await step('content iframes', () => readiness.contentIframeSnapshots(page, scenario));
     if (!state.tableaus.length && !iframeCount) return state;
-    if (state.tableaus.length) await step('Tableau chart screenshots', () => readiness.tableauSnapshots(page));
+    if (state.tableaus.some(viz => viz.state === 'ready')) await step('Tableau chart screenshots', () => readiness.tableauSnapshots(page));
     await step('final capture position', () => resetCapturePosition(page, viewport));
     return step('final layout', () => readiness.assets(page, scenario));
   });

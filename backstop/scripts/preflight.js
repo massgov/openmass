@@ -33,7 +33,7 @@ async function preflight() {
         await page.waitForTimeout(1000);
       }
       throw new Error('Site failed to pass two consecutive document and stylesheet checks');
-    });
+    }, { retries: 0 });
     console.log('[Readiness] Site passed two consecutive document and stylesheet checks');
   } finally {
     await browser.close();
