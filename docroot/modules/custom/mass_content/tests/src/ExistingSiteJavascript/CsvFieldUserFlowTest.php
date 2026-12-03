@@ -165,7 +165,10 @@ class CsvFieldUserFlowTest extends ExistingSiteSelenium2DriverTestBase {
    */
   private function waitForCsvTableReady(bool $expect_initial_rows = TRUE, string $initial_row_text = 'Alpha Office'): void {
     $this->waitForCsvTables();
-    $this->assertSession()->waitForElement('css', 'button.csv-field-search-submit', 30);
+    $this->assertNotNull(
+      $this->assertSession()->waitForElementVisible('css', 'button.csv-field-search-submit'),
+      'The CSV table Search button is visible.',
+    );
 
     if (!$expect_initial_rows) {
       return;
@@ -593,11 +596,19 @@ JS
     $section = $this->createSectionParagraph($csv_table);
     $node = $this->createOrgPageWithCsvTable($section, 'CSV Flow Mobile Controls');
 
+    // Let DataTables initialize at the narrow width. It measures responsive
+    // columns during initialization, which can race a resize after navigation.
+    $session = $this->getSession();
+    $session->resizeWindow(390, 844, 'current');
+    $this->assertTrue(
+      $session->wait(10000, 'window.matchMedia("(max-width: 767px)").matches'),
+      'The browser is at a narrow viewport.',
+    );
     $this->drupalGet('node/' . $node->id());
-    $this->getSession()->resizeWindow(390, 844, 'current');
     $this->waitForCsvTableReady(FALSE);
     $this->assertCsvTableSearchControlPresent();
     $this->waitForCsvTableLengthControlVisible(FALSE);
+    $this->assertFalse($this->csvTableBodyContainsText('Alpha Office'), 'CSV rows are hidden before searching.');
 
     $this->searchCsvTable('Unique Agency');
     $this->assertSession()->pageTextContains('Unique Agency');
