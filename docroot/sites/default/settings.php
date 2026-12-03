@@ -116,6 +116,8 @@ if(isset($_ENV['AH_SITE_ENVIRONMENT'])) {
 }
 
 // Now that secrets file was included, perform config overrides.
+// Use Akamai's default placeholder so its diagnostics detect missing credentials.
+$config['akamai.settings']['rest_api_url'] = getenv('AKAMAI_REST_API_URL') ?: 'https://xxxx-xxxxxxxxxxxxxxxx-xxxxxxxxxxxxxxxx.luna.akamaiapis.net/';
 $config['mass_analytics.settings']['looker_studio_url'] = getenv('LOOKER_STUDIO_URL');
 if (!empty(getenv('MASS_SENDGRID_TEMPLATE_ID'))) {
   $config['mass_sendgrid.settings']['template_id'] = getenv('MASS_SENDGRID_TEMPLATE_ID');
