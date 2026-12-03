@@ -123,13 +123,12 @@ final class TrashbinCommands extends DrushCommands {
         }
 
         $redirect_plan = $this->purgeRedirects->prepare($entity);
-        if ($redirect_plan['updates'] || $redirect_plan['create'] || $redirect_plan['preserve'] || $redirect_plan['remove']) {
-          $this->logger()->notice('ID={id}: {updates} redirect destinations, {create} URL bridges, {preserve} original redirects to preserve, and {remove} redirects to remove{simulation}.', [
+        if ($redirect_plan['updates'] || $redirect_plan['create'] || $redirect_plan['preserve']) {
+          $this->logger()->notice('ID={id}: {updates} redirect destinations, {create} URL bridges, and {preserve} original redirects to preserve{simulation}.', [
             'id' => $id,
             'updates' => count($redirect_plan['updates']),
             'create' => count($redirect_plan['create']),
             'preserve' => count($redirect_plan['preserve']),
-            'remove' => count($redirect_plan['remove']),
             'simulation' => $this->getConfig()->simulate() ? ' (simulation)' : '',
           ]);
         }
@@ -140,16 +139,6 @@ final class TrashbinCommands extends DrushCommands {
             'simulation' => $this->getConfig()->simulate() ? ' (simulation)' : '',
           ]);
         }
-        foreach ($redirect_plan['remove'] as $rid => $reason) {
-          $this->logger()->warning('ID={id}: {action} redirect ID={rid}, {source}: {reason}', [
-            'id' => $id,
-            'action' => $this->getConfig()->simulate() ? 'Would remove' : 'Removing',
-            'rid' => $rid,
-            'source' => $redirect_plan['originals'][$rid]['source']['path'],
-            'reason' => $reason,
-          ]);
-        }
-
         if ($this->getConfig()->simulate()) {
           foreach (['updates' => 'retarget', 'preserve' => 'retain'] as $section => $action) {
             foreach ($redirect_plan[$section] as $rid => $values) {
@@ -187,7 +176,7 @@ final class TrashbinCommands extends DrushCommands {
         ]);
       }
       catch (UnsafePurgeRedirectException $e) {
-        $this->logger()->warning('Skipping ID={id}; redirect plan changed before deletion: {reason}', [
+        $this->logger()->warning('Skipping ID={id} to preserve its redirects. {reason}', [
           'id' => $id,
           'reason' => $e->getMessage(),
         ]);

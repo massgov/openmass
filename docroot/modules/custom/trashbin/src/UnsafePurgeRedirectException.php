@@ -5,7 +5,7 @@ declare(strict_types=1);
 namespace Drupal\trashbin;
 
 /**
- * Concurrent redirect changes prevent applying a previously prepared purge.
+ * A redirect cannot be safely preserved during purge.
  */
 final class UnsafePurgeRedirectException extends \RuntimeException {
 

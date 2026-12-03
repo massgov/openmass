@@ -20,7 +20,7 @@ use Drupal\redirect\Entity\Redirect;
  *
  * Incoming redirects must stay attached to unpublished/trashed content while
  * it can be republished (DP-49254). Permanent deletion transfers working
- * redirects to surviving destinations and removes broken or ambiguous links.
+ * redirects to surviving destinations when the affected chains can be resolved.
  */
 final class TrashbinPurgeRedirects {
 
@@ -34,10 +34,13 @@ final class TrashbinPurgeRedirects {
   }
 
   /**
-   * Plans redirect transfer and cleanup without changing content or redirects.
+   * Plans redirect preservation without changing content or redirects.
    *
-   * @return array{updates: array, originals: array, create: array, preserve: array, remove: array, warnings: array}
-   *   Updates, checks, bridges, retained records, removals, and warnings.
+   * @return array{updates: array, originals: array, create: array, preserve: array, warnings: array}
+   *   Updates, checks, bridges, retained records, and warnings.
+   *
+   * @throws \Drupal\trashbin\UnsafePurgeRedirectException
+   *   If an affected redirect cannot be resolved safely.
    */
   public function prepare(EntityInterface $entity): array {
     $plan = [
@@ -45,7 +48,6 @@ final class TrashbinPurgeRedirects {
       'originals' => [],
       'create' => [],
       'preserve' => [],
-      'remove' => [],
       'warnings' => [],
     ];
     if (!in_array($entity->getEntityTypeId(), ['node', 'media'], TRUE) || !$this->entityTypeManager->hasDefinition('redirect')) {
@@ -109,37 +111,25 @@ final class TrashbinPurgeRedirects {
       'paths' => $paths,
       'automatic' => $automatic,
       'read' => $redirects,
-      'failed' => [],
-      'removed' => [],
     ];
-    $processed = [];
     $bridges = [];
-    while ($redirects) {
-      $redirect = reset($redirects);
+    foreach ($redirects as $redirect) {
       $id = $redirect->id();
-      unset($redirects[$id]);
-      $processed[$id] = TRUE;
       $original = $redirect->getRedirect();
       $language = $redirect->language()->getId();
       $source = '/' . $redirect->getSource()['path'];
       $incoming = $this->ownedSuffix($this->localPath($original, $language), $paths);
-      $affected = $incoming !== NULL || isset($paths[$source]);
-      if (!$affected && !isset($context['failed'][$id])) {
+      if ($incoming === NULL && !isset($paths[$source])) {
         continue;
       }
       $allow_self = isset($automatic[$id]);
-      $result = $this->resolve($original, $language, $context, [(string) $id => TRUE], $allow_self);
-      // Only failed branches need independent cleanup checks. Healthy chains
-      // have already been validated and need no second traversal here.
-      $redirects += array_diff_key($context['failed'], $processed);
-      if (isset($result['error'])) {
-        $plan['remove'][$id] = $result['error'];
-        continue;
+      try {
+        $result = $this->resolve($original, $language, $context, [(string) $id => TRUE], $allow_self);
+      }
+      catch (UnsafePurgeRedirectException $e) {
+        throw new UnsafePurgeRedirectException('Redirect ' . $id . ' from ' . $source . ' could not be resolved. ' . $e->getMessage(), 0, $e);
       }
       $resolved = $result['destination'];
-      if (!$affected) {
-        continue;
-      }
       if ($allow_self && $resolved === $original) {
         $plan['preserve'][$id] = $redirect->toArray();
         // This record does not authorize new bridges back to the deleted node.
@@ -183,42 +173,8 @@ final class TrashbinPurgeRedirects {
       }
       $plan['create'][$key] = $values;
     }
-    $this->removeStrandedIncomingRedirects($plan, $context);
     $plan['originals'] = array_map(fn($redirect) => $this->snapshot($redirect), $context['read']);
     return $plan;
-  }
-
-  /**
-   * Removes upstream links only if their destination stops working as well.
-   */
-  private function removeStrandedIncomingRedirects(array &$plan, array &$context): void {
-    $storage = $this->entityTypeManager->getStorage('redirect');
-    $checked = [];
-    while ($remaining = array_diff_key($plan['remove'], $checked)) {
-      $context['removed'] = $plan['remove'];
-      foreach (array_keys($remaining) as $id) {
-        $checked[$id] = TRUE;
-        $source = '/' . $context['read'][$id]->getSource()['path'];
-        $query = $storage->getQuery()->accessCheck(FALSE);
-        $matches = $query->orConditionGroup();
-        foreach (['internal:' . $source, 'entity:' . ltrim($source, '/')] as $uri) {
-          foreach (['', '/', '?', '#'] as $suffix) {
-            $matches->condition('redirect_redirect__uri', $uri . $suffix, $suffix === '' ? '=' : 'STARTS_WITH');
-          }
-        }
-        foreach ($storage->loadMultiple($query->condition($matches)->execute()) as $incoming) {
-          $incoming_id = $incoming->id();
-          if (isset($plan['remove'][$incoming_id]) || isset($plan['preserve'][$incoming_id]) || isset($plan['updates'][$incoming_id])) {
-            continue;
-          }
-          $context['read'][$incoming_id] = $incoming;
-          $resolved = $this->resolve($incoming->getRedirect(), $incoming->language()->getId(), $context, [(string) $incoming_id => TRUE]);
-          if (isset($resolved['error'])) {
-            $plan['remove'][$incoming_id] = $resolved['error'];
-          }
-        }
-      }
-    }
   }
 
   /**
@@ -249,7 +205,6 @@ final class TrashbinPurgeRedirects {
           $redirect->set('redirect_redirect', $destination);
           $redirect->save();
         }
-        $storage->delete($storage->loadMultiple(array_keys($plan['remove'])));
       }
       $entity->delete();
       // Entity deletion also removes aliases. Create bridges after that
@@ -280,7 +235,10 @@ final class TrashbinPurgeRedirects {
    * Checks chains, rewriting only references to paths being deleted.
    *
    * @return array
-   *   A destination and its validated target, or an error/ambiguity result.
+   *   A destination and its validated target.
+   *
+   * @throws \Drupal\trashbin\UnsafePurgeRedirectException
+   *   If there is no safe destination for the redirect.
    */
   private function resolve(array $destination, string $language, array &$context, array $visited, bool $allow_self = FALSE): array {
     $uri = $destination['uri'];
@@ -289,7 +247,7 @@ final class TrashbinPurgeRedirects {
     }
     $path = $this->localPath($destination, $language);
     if ($path === NULL) {
-      return ['error' => 'Unsupported redirect destination ' . $uri . '.'];
+      throw new UnsafePurgeRedirectException('Unsupported redirect destination ' . $uri . '.');
     }
     $requested_path = str_starts_with($uri, 'internal:')
       ? UrlHelper::parse(substr($uri, strlen('internal:')))['path']
@@ -310,9 +268,6 @@ final class TrashbinPurgeRedirects {
     $context['read'] += $redirects;
     $by_source = [];
     foreach ($redirects as $redirect) {
-      if (isset($context['removed'][$redirect->id()])) {
-        continue;
-      }
       $redirect_language = $redirect->language()->getId();
       if ($language !== LanguageInterface::LANGCODE_NOT_SPECIFIED && !in_array($redirect_language, [$language, LanguageInterface::LANGCODE_NOT_SPECIFIED], TRUE)) {
         continue;
@@ -335,13 +290,12 @@ final class TrashbinPurgeRedirects {
       }
     }
     $results = [];
-    $failures = [];
     foreach ($by_source as $languages) {
       if ($language === LanguageInterface::LANGCODE_NOT_SPECIFIED && array_diff(array_keys($languages), [$language])) {
         if ($suffix === NULL) {
           return ['destination' => $destination, 'target' => $destination];
         }
-        return ['error' => 'Language-dependent replacement for ' . $path . '.', 'ambiguous' => TRUE];
+        throw new UnsafePurgeRedirectException('Language-dependent replacement for ' . $path . '.');
       }
       $choices = $languages[$language] ?? $languages[LanguageInterface::LANGCODE_NOT_SPECIFIED];
       foreach ($choices as $choice) {
@@ -349,24 +303,14 @@ final class TrashbinPurgeRedirects {
           if ($suffix === NULL) {
             return ['destination' => $destination, 'target' => $destination];
           }
-          return ['error' => 'Query-dependent replacement for ' . $path . '.', 'ambiguous' => TRUE];
+          throw new UnsafePurgeRedirectException('Query-dependent replacement for ' . $path . '.');
         }
       }
       $redirect = reset($choices);
       if (isset($visited[$redirect->id()])) {
-        $context['failed'][$redirect->id()] = $redirect;
-        $failures[] = ['error' => 'Redirect loop at ' . $redirect->getSource()['path'] . '.'];
-        continue;
+        throw new UnsafePurgeRedirectException('Redirect loop at ' . $redirect->getSource()['path'] . '.');
       }
       $next = $this->resolve($redirect->getRedirect(), $language, $context, $visited + [$redirect->id() => TRUE]);
-      if (isset($next['error'])) {
-        $context['failed'][$redirect->id()] = $redirect;
-        if (!empty($next['ambiguous'])) {
-          return $next;
-        }
-        $failures[] = $next;
-        continue;
-      }
       // Compare final targets without flattening the destination we save.
       // Different healthy intermediate paths can reach the same final page.
       $target = $this->transferOptions($destination, $next['target']);
@@ -374,13 +318,10 @@ final class TrashbinPurgeRedirects {
       $results[serialize($target)] = ['destination' => $resolved, 'target' => $target];
     }
     if (count($results) > 1) {
-      return ['error' => 'Conflicting replacements for ' . $path . '.', 'ambiguous' => TRUE];
+      throw new UnsafePurgeRedirectException('Conflicting replacements for ' . $path . '.');
     }
     if ($results) {
       return reset($results);
-    }
-    if ($failures) {
-      return reset($failures);
     }
     if ($suffix !== NULL) {
       // This exception is allowed only for the initial automatic public-alias
@@ -388,18 +329,18 @@ final class TrashbinPurgeRedirects {
       if ($allow_self) {
         return ['destination' => $destination, 'target' => $destination];
       }
-      return ['error' => 'No onward replacement for ' . $path . '.'];
+      throw new UnsafePurgeRedirectException('No onward replacement for ' . $path . '.');
     }
     $url = $this->pathValidator->getUrlIfValidWithoutAccessCheck($path);
     if (!$url || !$url->isRouted()) {
-      return ['error' => 'Missing local replacement ' . $path . '.'];
+      throw new UnsafePurgeRedirectException('Missing local replacement ' . $path . '.');
     }
     foreach (['node', 'media'] as $type) {
       $id = $url->getRouteParameters()[$type] ?? NULL;
       if ($id !== NULL) {
         $target = $this->entityTypeManager->getStorage($type)->load($id);
         if (!$target) {
-          return ['error' => 'Missing replacement ' . $path . '.'];
+          throw new UnsafePurgeRedirectException('Missing replacement ' . $path . '.');
         }
       }
     }

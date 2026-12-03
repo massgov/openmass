@@ -179,9 +179,9 @@ class TrashbinCommandsTest extends MassExistingSiteBase {
   }
 
   /**
-   * A redirect without a replacement is removed and the whole batch is purged.
+   * An unresolved redirect skips its node and the purge continues the batch.
    */
-  public function testBrokenRedirectDoesNotBlockPurgeBatch(): void {
+  public function testUnresolvedRedirectSkipsOnlyItsNode(): void {
     $blocked = $this->createTrashedOrgPageWithActivity(10000);
     $healthy = $this->createTrashedOrgPageWithActivity(20000);
     $incoming = Redirect::create([
@@ -192,22 +192,26 @@ class TrashbinCommandsTest extends MassExistingSiteBase {
     ]);
     $incoming->save();
     $this->markEntityForCleanup($incoming);
+    $redirect_storage = \Drupal::entityTypeManager()->getStorage('redirect');
+    $redirect_storage->resetCache([$incoming->id()]);
+    $original = $redirect_storage->load($incoming->id())->toArray();
     $this->assertWindowContains('node', 2, [$blocked, $healthy]);
     $this->createCommand(simulate: TRUE)->purge('node', ['max' => 2, 'days-ago' => 180]);
     $storage = \Drupal::entityTypeManager()->getStorage('node');
     $storage->resetCache([$blocked, $healthy]);
     $this->assertNotNull($storage->load($blocked));
     $this->assertNotNull($storage->load($healthy));
-    $redirect_storage = \Drupal::entityTypeManager()->getStorage('redirect');
     $redirect_storage->resetCache([$incoming->id()]);
-    $this->assertNotNull($redirect_storage->load($incoming->id()), 'Simulation must not remove broken redirects.');
+    $this->assertSame($original, $redirect_storage->load($incoming->id())->toArray());
 
     $this->createCommand()->purge('node', ['max' => 2, 'days-ago' => 180]);
     $storage->resetCache([$blocked, $healthy]);
-    $this->assertNull($storage->load($blocked));
+    $this->assertNotNull($storage->load($blocked));
     $this->assertNull($storage->load($healthy));
     $redirect_storage->resetCache([$incoming->id()]);
-    $this->assertNull($redirect_storage->load($incoming->id()));
+    $saved = $redirect_storage->load($incoming->id());
+    $this->assertNotNull($saved);
+    $this->assertSame($original, $saved->toArray());
   }
 
   /**

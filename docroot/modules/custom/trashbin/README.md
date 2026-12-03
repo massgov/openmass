@@ -1,7 +1,7 @@
 # Permanent purge and redirects
 
 `drush trashbin:purge node` and `drush trashbin:purge media` preserve working
-redirects and clean up broken redirects when permanently deleting an entity.
+redirects when permanently deleting an entity.
 No additional contributed module is required.
 
 This complements DP-49254: while a page is unpublished or trashed, incoming
@@ -18,7 +18,7 @@ and handles its own queries, fragments, and language. Redirect IDs, sources,
 languages, and status codes are retained. Redirects for system URLs and aliases
 with a known replacement are still created, so direct links to those former
 addresses continue to work as well as existing friendly redirect chains.
-Redirect updates, removals, and entity deletion share one database transaction.
+Redirect updates and entity deletion share one database transaction.
 Existing unpublished target pages remain valid destinations: they may be
 published later. External HTTP/HTTPS destinations are not fetched or checked.
 
@@ -27,31 +27,28 @@ automatically create an old-public-alias redirect back to that same node. If
 there is no onward replacement, that direct, query-free record does not block
 purging: it is retained unchanged after deletion hooks run, without creating
 additional redirects to the deleted node. An explicit replacement still takes
-precedence. This exception preserves the record, not the deleted content.
+precedence.
 
-Redirect problems do not block permanent deletion. Affected redirects without
-an onward replacement, with loops, or with missing local targets are removed.
-Failed downstream branches and upstream links stranded by removals are checked
-independently; healthy chains do not need another cleanup traversal. Separate
-working redirects and surviving local routes are retained. This is scoped to
-the purged entity's redirect chains, not a site-wide redirect cleanup.
+When an affected redirect lacks an onward replacement, loops, or has a missing
+local target, the command logs the reason and skips the entity. The entity and
+its redirects remain intact, and the command continues with the next candidate.
 
 Different source paths may intentionally have different working destinations;
 each keeps its own mapping. If an incoming redirect needs a replacement for a
 deleted path and the fallback choices conflict or depend on query/language,
-only that ambiguous incoming redirect is removed. No replacement is chosen
-by creation date, and no bridge is created with conflicting destinations.
+the command skips the entity. If only a proposed URL bridge has conflicting
+destinations, the command logs a warning and omits the bridge.
 Conflict checks compare validated final targets, so different intermediate
 paths reaching the same target do not make a friendly URL ambiguous.
 Query/language-dependent routing through a surviving path is retained without
-flattening it. Warnings explain removals and ambiguous bridges.
+flattening it.
 
 Concurrent edits between planning and deletion still skip that entity so an
 editor's changes cannot be overwritten. A save or deletion failure rolls back
 the whole transaction.
 
 `drush --simulate trashbin:purge node` performs the same planning and reports
-proposed redirect updates, retained records, removals, and URL bridges without
+proposed redirect updates, retained records, URL bridges, and skips without
 saving them or deleting content.
 These protections apply to this command; other entity deletion entry points
 continue to use their existing deletion hooks.

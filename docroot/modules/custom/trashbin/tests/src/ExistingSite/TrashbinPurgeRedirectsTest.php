@@ -157,15 +157,14 @@ class TrashbinPurgeRedirectsTest extends MassExistingSiteBase {
   }
 
   /**
-   * Conflicting fallback choices do not overwrite existing source mappings.
+   * Conflicting fallback choices leave the entity and its redirects intact.
    */
-  public function testConflictingFallbacksRemoveOnlyAmbiguousIncomingLinks(): void {
+  public function testConflictingFallbacksSkipPurge(): void {
     $node = $this->trashedNode();
     $base = '/node/' . $node->id();
     $first = $this->source();
     $second = $this->source();
-    $third = $this->source();
-    foreach ([$first, $second, $third] as $public) {
+    foreach ([$first, $second] as $public) {
       $this->alias($node, $public . '---unpublished');
     }
     $target_one = $this->targetNode();
@@ -174,45 +173,25 @@ class TrashbinPurgeRedirectsTest extends MassExistingSiteBase {
     $destination_two = 'internal:/node/' . $target_two->id();
     $one = $this->redirect($first, $destination_one, 302);
     $two = $this->redirect($second, $destination_two);
-    $one_original = $one->toArray();
-    $two_original = $two->toArray();
     $exact_one = $this->redirect($this->source(), 'internal:' . $first);
     $exact_two = $this->redirect($this->source(), 'internal:' . $second);
     $ambiguous = $this->redirect($this->source(), 'internal:' . $base);
-    $middle = $this->redirect($this->source(), 'internal:' . $base);
-    $chain = $this->redirect($third, 'internal:/' . $middle->getSource()['path']);
-    $upstream = $this->redirect($this->source(), 'internal:/' . $chain->getSource()['path']);
+    $upstream = $this->redirect($this->source(), 'internal:/' . $ambiguous->getSource()['path']);
 
-    $plan = $this->service()->prepare($node);
-    $this->assertStringContainsString('Conflicting replacements', $plan['remove'][$ambiguous->id()]);
-    $this->assertNotEmpty($plan['warnings'], 'Report missing URL bridges with ambiguous destinations.');
-    $this->assertEmpty($plan['create'], 'Do not choose the newest conflicting destination for a missing URL.');
-    $this->service()->delete($node, $plan);
-
-    $this->assertNull(\Drupal::entityTypeManager()->getStorage('node')->load($node->id()));
-    $this->assertSame($one_original, $this->reload($one)->toArray());
-    $this->assertSame($two_original, $this->reload($two)->toArray());
-    $this->assertSame($destination_one, $this->reload($exact_one)->getRedirect()['uri']);
-    $this->assertSame($destination_two, $this->reload($exact_two)->getRedirect()['uri']);
-    foreach ([$ambiguous, $middle, $chain, $upstream] as $redirect) {
-      $this->assertNull($this->reload($redirect));
-    }
-    $this->drupalGet(ltrim($first, '/'));
-    $this->assertSession()->addressEquals($target_one->toUrl()->toString());
-    $this->drupalGet(ltrim($second, '/'));
-    $this->assertSession()->addressEquals($target_two->toUrl()->toString());
+    $this->assertPurgeBlocked($node, 'Conflicting replacements', [
+      $one, $two, $exact_one, $exact_two, $ambiguous, $upstream,
+    ]);
   }
 
   /**
-   * A broken branch cannot delete a valid redirect on another node address.
+   * A loop blocks purge even when an independent redirect works.
    */
-  public function testLoopCleanupPreservesIndependentWorkingReplacement(): void {
+  public function testLoopSkipsPurgeWithIndependentWorkingReplacement(): void {
     $node = $this->trashedNode();
     $base = '/node/' . $node->id();
     $alias = $this->source();
     $this->alias($node, $alias);
     $working = $this->redirect($base, 'https://example.com/working');
-    $working_original = $working->toArray();
     $first = $this->source();
     $second = $this->source();
     $loop = [
@@ -224,22 +203,13 @@ class TrashbinPurgeRedirectsTest extends MassExistingSiteBase {
     $upstream = $this->redirect($this->source(), 'internal:/' . $loop[3]->getSource()['path']);
     $valid_incoming = $this->redirect($this->source(), 'internal:' . $base);
 
-    $plan = $this->service()->prepare($node);
-    $this->markBridgesForCleanup($plan);
-    $this->service()->delete($node, $plan);
-
-    $this->assertNull(\Drupal::entityTypeManager()->getStorage('node')->load($node->id()));
-    foreach (array_merge($loop, [$upstream]) as $redirect) {
-      $this->assertNull($this->reload($redirect));
-    }
-    $this->assertSame($working_original, $this->reload($working)->toArray());
-    $this->assertSame('https://example.com/working', $this->reload($valid_incoming)->getRedirect()['uri']);
+    $this->assertPurgeBlocked($node, 'Redirect loop', [...$loop, $upstream, $working, $valid_incoming]);
   }
 
   /**
-   * Removing an invalid redirect must not remove a usable underlying route.
+   * A missing target behind a surviving route also blocks purge.
    */
-  public function testUpstreamLinkToSurvivingPageRemainsAfterBrokenRedirectRemoval(): void {
+  public function testMissingTargetBehindSurvivingPageSkipsPurge(): void {
     $node = $this->trashedNode();
     $alias = $this->source();
     $this->alias($node, $alias);
@@ -248,22 +218,13 @@ class TrashbinPurgeRedirectsTest extends MassExistingSiteBase {
     $broken = $this->redirect($target_path, 'internal:' . $this->source());
     $outgoing = $this->redirect($alias, 'internal:' . $target_path);
     $upstream = $this->redirect($this->source(), 'internal:' . $target_path);
-    $original = $upstream->toArray();
-
-    $plan = $this->service()->prepare($node);
-    $this->service()->delete($node, $plan);
-
-    $this->assertNull(\Drupal::entityTypeManager()->getStorage('node')->load($node->id()));
-    $this->assertNull($this->reload($broken));
-    $this->assertNull($this->reload($outgoing));
-    $this->assertSame($original, $this->reload($upstream)->toArray(), 'The existing target page remains usable once its broken redirect is removed.');
-    $this->assertNotNull(\Drupal::entityTypeManager()->getStorage('node')->load($target->id()));
+    $this->assertPurgeBlocked($node, 'Missing local replacement', [$broken, $outgoing, $upstream]);
   }
 
   /**
-   * A media page loop is removed without affecting its working download URL.
+   * A media page loop blocks purge even when its download redirect works.
    */
-  public function testMediaPageLoopDoesNotRemoveWorkingDownloadRedirects(): void {
+  public function testMediaPageLoopSkipsPurgeWithWorkingDownloadRedirects(): void {
     $mid = $this->createTrashedDocumentMediaWithActivity(time());
     $media = \Drupal::entityTypeManager()->getStorage('media')->load($mid);
     $base = '/media/' . $mid;
@@ -278,16 +239,7 @@ class TrashbinPurgeRedirectsTest extends MassExistingSiteBase {
     $download = $this->redirect($alias . '/download', 'https://example.com/working.pdf');
     $incoming = $this->redirect($this->source(), 'internal:' . $base . '/download');
 
-    $plan = $this->service()->prepare($media);
-    $this->markBridgesForCleanup($plan);
-    $this->service()->delete($media, $plan);
-
-    $this->assertNull(\Drupal::entityTypeManager()->getStorage('media')->load($mid));
-    foreach ($broken as $redirect) {
-      $this->assertNull($this->reload($redirect));
-    }
-    $this->assertSame('https://example.com/working.pdf', $this->reload($download)->getRedirect()['uri']);
-    $this->assertSame('https://example.com/working.pdf', $this->reload($incoming)->getRedirect()['uri']);
+    $this->assertPurgeBlocked($media, 'Redirect loop', [...$broken, $download, $incoming]);
   }
 
   /**
@@ -304,7 +256,6 @@ class TrashbinPurgeRedirectsTest extends MassExistingSiteBase {
     $incoming = $this->redirect($this->source(), 'internal:/node/' . $node->id());
 
     $plan = $this->service()->prepare($node);
-    $this->assertEmpty($plan['remove']);
     $this->markBridgesForCleanup($plan);
     $this->service()->delete($node, $plan);
 
@@ -334,7 +285,6 @@ class TrashbinPurgeRedirectsTest extends MassExistingSiteBase {
     $originals = array_map(fn($redirect) => $redirect->toArray(), [$middle, $one, $two]);
 
     $plan = $this->service()->prepare($node);
-    $this->assertEmpty($plan['remove'], 'Both choices reach the same target; the public friendly URL must remain usable.');
     $this->assertEmpty($plan['warnings']);
     $this->assertNotEmpty($plan['create'], 'Retain direct access to former addresses through URL bridges.');
     $this->markBridgesForCleanup($plan);
@@ -352,7 +302,7 @@ class TrashbinPurgeRedirectsTest extends MassExistingSiteBase {
    *
    * @dataProvider longChainProvider
    */
-  public function testLongChainIsRemovedOnlyWhenItLoops(bool $loop): void {
+  public function testLongChainBlocksPurgeOnlyWhenItLoops(bool $loop): void {
     $node = $this->trashedNode();
     $alias = $this->source();
     $this->alias($node, $alias);
@@ -368,21 +318,18 @@ class TrashbinPurgeRedirectsTest extends MassExistingSiteBase {
       $redirects[] = $this->redirect($path, $destination);
     }
     $outgoing = $this->redirect($alias, 'internal:' . $paths[0]);
+    if ($loop) {
+      $this->assertPurgeBlocked($node, 'Redirect loop', [...$redirects, $outgoing]);
+      return;
+    }
     $plan = $this->service()->prepare($node);
     $this->markBridgesForCleanup($plan);
     $this->service()->delete($node, $plan);
 
     $this->assertNull(\Drupal::entityTypeManager()->getStorage('node')->load($node->id()));
-    if ($loop) {
-      foreach (array_merge($redirects, [$outgoing]) as $redirect) {
-        $this->assertNull($this->reload($redirect));
-      }
-    }
-    else {
-      $this->assertSame('internal:' . $paths[0], $this->reload($outgoing)->getRedirect()['uri']);
-      foreach ($redirects as $redirect) {
-        $this->assertSame($redirect->getRedirect(), $this->reload($redirect)->getRedirect());
-      }
+    $this->assertSame('internal:' . $paths[0], $this->reload($outgoing)->getRedirect()['uri']);
+    foreach ($redirects as $redirect) {
+      $this->assertSame($redirect->getRedirect(), $this->reload($redirect)->getRedirect());
     }
   }
 
@@ -394,24 +341,22 @@ class TrashbinPurgeRedirectsTest extends MassExistingSiteBase {
   }
 
   /**
-   * Redirect cleanup never blocks purge and preserves independent valid rules.
+   * Purge requires a safe replacement, including when Pathauto added a link.
    *
-   * @dataProvider cleanupGraphProvider
+   * @dataProvider redirectResolutionProvider
    */
-  public function testRedirectProblemsDoNotBlockPurge(string $kind, ?string $reason, bool $with_automatic = FALSE): void {
+  public function testPurgeRequiresSafeReplacement(string $kind, ?string $reason, bool $with_automatic = FALSE): void {
     $node = $this->trashedNode();
     $base = '/node/' . $node->id();
     $alias = '/trashbin-unsafe-' . strtolower($this->randomMachineName());
     $this->alias($node, $with_automatic ? $alias . '---unpublished' : $alias);
+    $automatic = NULL;
     if ($with_automatic) {
       $automatic = $this->redirect($alias, 'internal:' . $base);
-      $automatic_original = $automatic->toArray();
       $alias .= '---unpublished';
     }
     $incoming = $this->redirect($this->source(), 'internal:' . $base);
-    $original = $incoming->toArray();
     $unrelated = $this->redirect($this->source(), 'https://example.com/unrelated');
-    $unrelated_original = $unrelated->toArray();
     $outgoing = [];
     $middle = '/trashbin-middle-' . strtolower($this->randomMachineName());
     if ($kind === 'missing') {
@@ -421,7 +366,7 @@ class TrashbinPurgeRedirectsTest extends MassExistingSiteBase {
       $outgoing[] = $this->redirect($alias, 'internal:' . $middle);
       $outgoing[] = $this->redirect($middle, 'internal:' . $alias);
     }
-    elseif ($kind === 'conflict') {
+    elseif ($kind === 'exact') {
       $outgoing[] = $this->redirect($alias, 'https://example.com/one');
       $outgoing[] = $this->redirect($base, 'https://example.com/two');
     }
@@ -432,7 +377,6 @@ class TrashbinPurgeRedirectsTest extends MassExistingSiteBase {
       $incoming->setLanguage('und');
       $incoming->save();
       $incoming = $this->reload($incoming);
-      $original = $incoming->toArray();
       $outgoing[] = $this->redirect($alias, 'https://example.com/one');
     }
     elseif ($kind === 'unpublished') {
@@ -441,64 +385,43 @@ class TrashbinPurgeRedirectsTest extends MassExistingSiteBase {
       $target->save();
       $outgoing[] = $this->redirect($alias, 'internal:/node/' . $target->id());
     }
-    $plan = $this->service()->prepare($node);
     if ($reason !== NULL) {
-      $this->assertStringContainsString($reason, $plan['remove'][$incoming->id()]);
+      $redirects = [$incoming, $unrelated, ...$outgoing];
+      if ($automatic) {
+        $redirects[] = $automatic;
+      }
+      $this->assertPurgeBlocked($node, $reason, $redirects);
+      return;
     }
-    $this->assertNotNull(\Drupal::entityTypeManager()->getStorage('node')->load($node->id()));
-    $this->assertSame($original, $this->reload($incoming)->toArray());
-    if ($with_automatic) {
-      $this->assertSame($automatic_original, $this->reload($automatic)->toArray());
-    }
+    $plan = $this->service()->prepare($node);
     $this->markBridgesForCleanup($plan);
     $this->service()->delete($node, $plan);
 
     $this->assertNull(\Drupal::entityTypeManager()->getStorage('node')->load($node->id()));
-    if ($reason !== NULL) {
-      $this->assertNull($this->reload($incoming));
-    }
-    else {
-      $expected = $kind === 'conflict' ? 'https://example.com/two' : 'internal:/node/' . $target->id();
-      $this->assertSame($expected, $this->reload($incoming)->getRedirect()['uri']);
-    }
+    $expected = $kind === 'exact' ? 'https://example.com/two' : 'internal:/node/' . $target->id();
+    $this->assertSame($expected, $this->reload($incoming)->getRedirect()['uri']);
     foreach ($outgoing as $redirect) {
-      if (in_array($kind, ['missing', 'loop'], TRUE)) {
-        $this->assertNull($this->reload($redirect), 'Remove the broken downstream records as well as incoming links.');
-      }
-      else {
-        $this->assertSame($redirect->getRedirect()['uri'], $this->reload($redirect)->getRedirect()['uri'], 'Keep each existing valid source and destination.');
-      }
+      $this->assertSame($redirect->toArray(), $this->reload($redirect)->toArray());
     }
-    if ($with_automatic) {
-      if (in_array($kind, ['missing', 'loop', 'query'], TRUE)) {
-        $this->assertNull($this->reload($automatic));
-      }
-      else {
-        $expected = match ($kind) {
-          'conflict' => 'https://example.com/two',
-          'language' => 'https://example.com/one',
-          'unpublished' => 'internal:/node/' . $target->id(),
-          default => 'internal:' . $base,
-        };
-        $this->assertSame($expected, $this->reload($automatic)->getRedirect()['uri']);
-      }
+    if ($automatic) {
+      $this->assertSame($expected, $this->reload($automatic)->getRedirect()['uri']);
     }
-    $this->assertSame($unrelated_original, $this->reload($unrelated)->toArray());
+    $this->assertSame($unrelated->toArray(), $this->reload($unrelated)->toArray());
   }
 
-  public static function cleanupGraphProvider(): array {
+  public static function redirectResolutionProvider(): array {
     return [
       'no replacement' => ['none', 'No onward replacement'],
       'missing target' => ['missing', 'Missing local replacement'],
       'loop' => ['loop', 'Redirect loop'],
-      'different targets selected by exact path' => ['conflict', NULL],
+      'different targets selected by exact path' => ['exact', NULL],
       'query-dependent target' => ['query', 'Query-dependent replacement'],
       'language-dependent target' => ['language', 'Language-dependent replacement'],
       'unpublished target retained' => ['unpublished', NULL],
       'incoming without replacement alongside automatic redirect' => ['none', 'No onward replacement', TRUE],
       'missing target alongside automatic redirect' => ['missing', 'Missing local replacement', TRUE],
       'loop alongside automatic redirect' => ['loop', 'Redirect loop', TRUE],
-      'different targets alongside automatic redirect' => ['conflict', NULL, TRUE],
+      'different targets selected by exact path alongside automatic redirect' => ['exact', NULL, TRUE],
       'query-dependent target alongside automatic redirect' => ['query', 'Query-dependent replacement', TRUE],
       'language-dependent target alongside automatic redirect' => ['language', 'Language-dependent replacement', TRUE],
       'unpublished target alongside automatic redirect' => ['unpublished', NULL, TRUE],
@@ -515,12 +438,7 @@ class TrashbinPurgeRedirectsTest extends MassExistingSiteBase {
     $this->redirect($alias, 'https://example.com/replacement');
     $incoming = $this->redirect($this->source(), 'internal:/node/' . $node->id());
     $original = $incoming->toArray();
-    $broken_alias = $alias . '-broken';
-    $this->alias($node, $broken_alias);
-    $broken = $this->redirect($broken_alias, 'internal:' . $this->source());
-    $broken_original = $broken->toArray();
     $plan = $this->service()->prepare($node);
-    $this->assertArrayHasKey($broken->id(), $plan['remove']);
     $failing = $this->createMock(EntityInterface::class);
     $failing->method('getEntityTypeId')->willReturn('node');
     $failing->method('id')->willReturn($node->id());
@@ -539,7 +457,6 @@ class TrashbinPurgeRedirectsTest extends MassExistingSiteBase {
     $this->assertSame('Simulated failure after entity deletion.', $exception->getMessage());
     $this->assertNotNull(\Drupal::entityTypeManager()->getStorage('node')->load($node->id()));
     $this->assertSame($original, $this->reload($incoming)->toArray());
-    $this->assertSame($broken_original, $this->reload($broken)->toArray(), 'A failed purge must also roll back redirect removals.');
     $this->assertNotEmpty(\Drupal::entityTypeManager()->getStorage('path_alias')->loadByProperties(['path' => '/node/' . $node->id()]));
   }
 
@@ -566,25 +483,50 @@ class TrashbinPurgeRedirectsTest extends MassExistingSiteBase {
   }
 
   /**
-   * Records planned for removal are protected from concurrent edits as well.
+   * Retained automatic redirects are protected from concurrent edits.
    */
-  public function testConcurrentEditOfBrokenRedirectBlocksDeletion(): void {
+  public function testConcurrentEditOfAutomaticRedirectBlocksDeletion(): void {
     $node = $this->trashedNode();
-    $incoming = $this->redirect($this->source(), 'internal:/node/' . $node->id());
+    $public = $this->source();
+    $this->alias($node, $public . '---unpublished');
+    $automatic = $this->redirect($public, 'internal:/node/' . $node->id());
     $service = $this->service();
     $plan = $service->prepare($node);
-    $this->assertArrayHasKey($incoming->id(), $plan['remove']);
-    $incoming->set('redirect_redirect', ['uri' => 'https://example.com/editor-fix']);
-    $incoming->save();
+    $this->assertArrayHasKey($automatic->id(), $plan['preserve']);
+    $automatic->set('redirect_redirect', ['uri' => 'https://example.com/editor-fix']);
+    $automatic->save();
     try {
       $service->delete($node, $plan);
-      $this->fail('Do not remove a redirect fixed by an editor after planning.');
+      $this->fail('A concurrent edit to an automatic redirect must block deletion.');
     }
     catch (UnsafePurgeRedirectException $e) {
       $this->assertStringContainsString('changed during purge', $e->getMessage());
     }
     $this->assertNotNull(\Drupal::entityTypeManager()->getStorage('node')->load($node->id()));
-    $this->assertSame('https://example.com/editor-fix', $this->reload($incoming)->getRedirect()['uri']);
+    $this->assertSame('https://example.com/editor-fix', $this->reload($automatic)->getRedirect()['uri']);
+  }
+
+  /**
+   * Asserts that unsafe redirect planning leaves the entity and rules intact.
+   */
+  private function assertPurgeBlocked(EntityInterface $entity, string $reason, array $redirects): void {
+    $originals = array_map(fn(Redirect $redirect) => $redirect->toArray(), $redirects);
+    try {
+      $this->service()->prepare($entity);
+      $this->fail('An unresolved redirect must block purge.');
+    }
+    catch (UnsafePurgeRedirectException $e) {
+      $this->assertStringContainsString($reason, $e->getMessage());
+    }
+
+    $storage = \Drupal::entityTypeManager()->getStorage($entity->getEntityTypeId());
+    $storage->resetCache([$entity->id()]);
+    $this->assertNotNull($storage->load($entity->id()));
+    foreach ($redirects as $index => $redirect) {
+      $saved = $this->reload($redirect);
+      $this->assertNotNull($saved);
+      $this->assertSame($originals[$index], $saved->toArray());
+    }
   }
 
   private function service(): TrashbinPurgeRedirects {
