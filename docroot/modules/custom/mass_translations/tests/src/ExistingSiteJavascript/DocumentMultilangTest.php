@@ -4,12 +4,12 @@ namespace Drupal\Tests\mass_translations\ExistingSiteJavascript;
 
 use Drupal\file\Entity\File;
 use weitzman\DrupalTestTraits\Entity\MediaCreationTrait;
-use MassGov\Dtt\MassExistingSiteSelenium2DriverTestBase;
+use weitzman\DrupalTestTraits\ExistingSiteSelenium2DriverTestBase;
 
 /**
  * Multilanguage documents tests.
  */
-class DocumentMultilangTest extends MassExistingSiteSelenium2DriverTestBase {
+class DocumentMultilangTest extends ExistingSiteSelenium2DriverTestBase {
 
   use MediaCreationTrait;
 
