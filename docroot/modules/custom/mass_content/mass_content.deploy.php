@@ -402,3 +402,43 @@ function mass_content_deploy_tableau_embed_type_update(&$sandbox) {
     return t('All tableau_embed paragraphs have been updated with the "default" value in field_tableau_embed_type and reflected in the referencing nodes.');
   }
 }
+
+/**
+ * Initialize profile collection to disabled on existing service cards.
+ */
+function mass_content_deploy_service_card_apc_defaults(&$sandbox) {
+  $storage = \Drupal::entityTypeManager()->getStorage('node');
+  $query = $storage->getQuery()
+    ->accessCheck(FALSE)
+    ->condition('type', 'api_service_card');
+
+  if (empty($sandbox)) {
+    $sandbox['progress'] = 0;
+    $sandbox['current'] = 0;
+    $count = clone $query;
+    $sandbox['max'] = $count->count()->execute();
+  }
+
+  $batch_size = 10;
+  $ids = $query->condition('nid', $sandbox['current'], '>')
+    ->sort('nid')
+    ->range(0, $batch_size)
+    ->execute();
+
+  foreach ($ids as $id) {
+    // Reload each card before updating instead of retaining a batch snapshot.
+    $node = $storage->loadUnchanged($id);
+    if ($node && $node->get('field_api_srv_card_apc_enabled')->isEmpty()) {
+      $node->set('field_api_srv_card_apc_enabled', 0);
+      $node->setSyncing(TRUE);
+      $node->save();
+    }
+    $sandbox['current'] = $id;
+    $sandbox['progress']++;
+  }
+
+  $sandbox['#finished'] = empty($ids) || empty($sandbox['max']) ? 1 : min(1, $sandbox['progress'] / $sandbox['max']);
+  if ($sandbox['#finished'] >= 1) {
+    return t('Profile collection has been disabled on existing service cards without an explicit value.');
+  }
+}
