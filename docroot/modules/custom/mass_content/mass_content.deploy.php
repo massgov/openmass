@@ -419,17 +419,21 @@ function mass_content_deploy_service_card_apc_defaults(&$sandbox) {
     $sandbox['max'] = $count->count()->execute();
   }
 
+  $batch_size = 10;
   $ids = $query->condition('nid', $sandbox['current'], '>')
     ->sort('nid')
-    ->range(0, 50)
+    ->range(0, $batch_size)
     ->execute();
 
-  foreach ($storage->loadMultiple($ids) as $node) {
-    if ($node->get('field_api_srv_card_apc_enabled')->isEmpty()) {
+  foreach ($ids as $id) {
+    // Reload each card before updating instead of retaining a batch snapshot.
+    $node = $storage->loadUnchanged($id);
+    if ($node && $node->get('field_api_srv_card_apc_enabled')->isEmpty()) {
       $node->set('field_api_srv_card_apc_enabled', 0);
+      $node->setSyncing(TRUE);
       $node->save();
     }
-    $sandbox['current'] = $node->id();
+    $sandbox['current'] = $id;
     $sandbox['progress']++;
   }
 
