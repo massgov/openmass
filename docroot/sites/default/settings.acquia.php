@@ -36,7 +36,6 @@ if (file_exists($secrets_file)) {
 /**
  * Loads global secrets.
  *
- * - Used by TFA's encryption profile'.
  * - Used by Akamai module's Key module integration.
  */
 $secrets_file_global = '/home/massgov/.app/secrets.settings.php';
