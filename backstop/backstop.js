@@ -20,38 +20,48 @@ const viewportArg = viewportConfig.length ? viewportConfig[0].replace('--viewpor
 
 const target = opts.length ? opts[0].replace('--target=', '') : 'prod';
 
-const scenarios = pages.map(function(page) {
-  let base = process.env.BASE_URL;
-  let auth = false;
-  let removeSelectors = [];
+// Protected environments receive HTTP credentials in before.js through the
+// browser context. Scenarios only carry the httpAuth flag, never the values,
+// because Backstop copies scenario URLs into its reports.
+let base;
+let httpAuth = false;
+switch (target) {
+  case 'prod':
+    base = 'https://www.mass.gov';
+    break;
+  case 'local':
+    base = 'http://mass-web';
+    break;
+  case 'test':
+    // Drupal does not ask for Basic Auth on stage.mass.gov (see
+    // docroot/sites/default/settings.acquia.php), but the edge answers
+    // unauthenticated requests from CircleCI with 503. Send the credentials
+    // when they are configured; local runs without them still work.
+    base = 'https://stage.mass.gov';
+    httpAuth = require('./scripts/auth').available();
+    break;
+  case 'tugboat': {
+    const tugboat = process.argv.filter(arg => arg.match(/^--tugboat=/))
+    if (tugboat.length < 1) {
+      throw '--tugboat must be specified with a preview URL if --target=tugboat is set.'
+    }
+    base = tugboat[0].replace('--tugboat=', '');
+    break;
+  }
+  default:
+    // Fail before any capture when the credentials are missing.
+    require('./scripts/auth').credentials(target);
+    httpAuth = true;
+    base = `https://${target}.edit.mass.gov`;
+}
 
-  switch (target) {
-    case 'prod':
-      base = 'https://www.mass.gov';
-      break;
-    case 'local':
-      base = 'http://mass-web';
-      break;
-    case 'test':
-      auth = getAuth();
-      base = `https://${auth.username}:${auth.password}@stage.mass.gov`;
-      break;
-    case 'tugboat':
-      const opts = process.argv.filter(arg => arg.match(/^--tugboat=/))
-      if (opts.length < 1) {
-        throw '--tugboat must be specified with a preview URL if --target=tugboat is set.'
-      }
-      base = opts[0].replace('--tugboat=', '');
-      break;
-    default:
-      auth = getAuth();
-      base = `https://${auth.username}:${auth.password}@${target}.edit.mass.gov`;
-  }
+const scenarios = pages.map(function(page) {
+  let removeSelectors = [];
   const url = new URL(`${base}${page.url}`);
-  let separator = "?";
-  if (url.search !== "") {
-    separator = "&";
+  if (url.username || url.password) {
+    throw new Error('Do not put credentials in Backstop URLs; Backstop writes them to its reports. Use LOWER_ENVIR_AUTH_USER and LOWER_ENVIR_AUTH_PASS instead.');
   }
+  if (withCache) url.searchParams.set('cachebuster', Math.random().toString(36).substring(7));
   if (page.screens !== undefined) {
     if (page.screens.length > 0 && page.viewports === undefined) {
       page.viewports = page.screens.map(function (screen) {
@@ -91,21 +101,15 @@ const scenarios = pages.map(function(page) {
   }
   return {
     ...page,
-    url: withCache ? `${base}${page.url}${separator}cachebuster=${Math.random().toString(36).substring(7)}` : `${base}${page.url}`,
+    // Backstop applies its default after onReadyScript. Set it now so engine
+    // failures use the same reference filename as successful document captures.
+    selectors: page.selectors?.length ? page.selectors : ['document'],
+    url: url.href,
+    httpAuth,
     misMatchThreshold: 0.1,
     removeSelectors,
   }
 });
-
-function getAuth() {
-  // Trim leading and trailing quotes off of the auth variables.
-  // This works around docker-compose's handling of environment
-  // variables with quotes.
-  return {
-    username: process.env.LOWER_ENVIR_AUTH_USER.replace(/(^["']|["']$)/g, ''),
-    password: process.env.LOWER_ENVIR_AUTH_PASS.replace(/(^["']|["']$)/g, '')
-  }
-}
 
 const viewports = [
   {
@@ -143,7 +147,7 @@ module.exports = {
     },
     "onBeforeScript": "before.js",
     "onReadyScript": "ready.js",
-    "readyTimeout": "90000",
+    "readyTimeout": 90000,
     "asyncCaptureLimit": 1,
     "report": ["browser", "CI"],
     "engine": "playwright",
