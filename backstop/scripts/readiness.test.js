@@ -456,11 +456,33 @@ test('missing CSS is a readiness failure with HTTP diagnostics', async () => {
     if (request.url === '/style.css') { response.writeHead(404); response.end(); return true; }
     return false;
   };
-  const scenario = { label: 'missing-css', url: `${origin}/page`, captureTimeout: 700 };
-  await capture(scenario, page => assert.rejects(ready(page, scenario, viewport), /Readiness: stylesheets/));
+  // The failure is immediate; the long deadline only keeps slow CI from
+  // timing out before the stylesheet check.
+  const scenario = { label: 'missing-css', url: `${origin}/page`, captureTimeout: 5000 };
+  await capture(scenario, page => assert.rejects(ready(page, scenario, viewport), /Readiness: stylesheets\] Stylesheet failed: .*\(HTTP 404\)/));
   const result = report(scenario.label);
   assert.equal(result.outcome, 'readiness-failure');
+  assert.deepEqual(result.retries, [], 'An HTTP error is not retried');
   assert.ok(result.requests.some(request => request.type === 'stylesheet' && request.status === 404));
+});
+
+test('a stylesheet that fails with a network error gets one more attempt on a reloaded page', async () => {
+  handle = (request, response) => {
+    if (request.url !== '/page') return false;
+    response.writeHead(200, { 'content-type': 'text/html' });
+    response.end(html('<p>Styled</p>'));
+    return true;
+  };
+  let stylesheets = 0;
+  const scenario = { label: 'network-css', url: `${origin}/page`, captureTimeout: 5000 };
+  await capture(scenario, page => ready(page, scenario, viewport), viewport,
+    page => page.route('**/style.css', route => ++stylesheets === 1 ? route.abort('connectionreset') : route.fallback()));
+  assert.equal(stylesheets, 2);
+  const result = report(scenario.label);
+  assert.equal(result.outcome, 'ready');
+  assert.equal(result.retries.length, 1);
+  assert.equal(result.retries[0].stage, 'stylesheets');
+  assert.match(result.retries[0].error, /net::ERR_/);
 });
 
 test('readiness leaves responsive fallback URLs, source rules, crop and layout unchanged', async () => {
@@ -585,8 +607,46 @@ test('CI preflight requires consecutive successful stylesheet checks after a fai
   };
   const { stdout, stderr } = await promisify(execFile)(process.execPath, [path.join(__dirname, 'preflight.js'), '--target=tugboat', `--tugboat=${origin}`]);
   assert.equal(stylesheets, 3, stderr);
-  assert.match(stderr, /Preflight attempt 1 failed/);
+  assert.match(stderr, /Preflight attempt 1 failed at the stylesheets check: Error: Stylesheet failed: http:\/\/127\.0\.0\.1:\d+\/style\.css \(HTTP 404\)/);
   assert.match(stdout, /two consecutive document and stylesheet checks/);
+});
+
+test('a hanging stylesheet uses up one preflight check instead of the whole preflight', async () => {
+  let stylesheets = 0;
+  let hanging;
+  handle = (request, response) => {
+    // No scripts, so the hanging stylesheet does not delay DOMContentLoaded.
+    if (request.url === '/') { response.writeHead(200, { 'content-type': 'text/html' }); response.end('<!doctype html><html><head><link rel="stylesheet" href="/style.css"></head><body>Home</body></html>'); return true; }
+    if (request.url === '/style.css') {
+      if (++stylesheets === 1) { hanging = response; return true; }
+      response.writeHead(200, { 'content-type': 'text/css', 'cache-control': 'no-store' });
+      response.end('body { color: black; }');
+      return true;
+    }
+    return false;
+  };
+  const script = `require(${JSON.stringify(path.join(__dirname, 'preflight.js'))})({ stylesheetTimeout: 500 }).catch(error => { console.error(error.message); process.exitCode = 1; });`;
+  try {
+    const { stdout, stderr } = await promisify(execFile)(process.execPath, ['-e', script, '--', '--target=tugboat', `--tugboat=${origin}`]);
+    assert.match(stderr, /Preflight attempt 1 failed at the stylesheets check: TimeoutError: Stylesheets did not finish loading within 500ms/);
+    assert.equal(stylesheets, 3, stderr);
+    assert.match(stdout, /two consecutive document and stylesheet checks/);
+  } finally { hanging?.end(); }
+});
+
+test('a failed reload for the retry is logged and the first failure is reported', async () => {
+  handle = (request, response) => {
+    if (request.url !== '/page') return false;
+    response.writeHead(200, { 'content-type': 'text/html' });
+    response.end(html('<div class="csv-table">Loading CSV</div>'));
+    return true;
+  };
+  let documents = 0;
+  const scenario = { label: 'failed-retry-reload', url: `${origin}/page`, captureTimeout: 1500 };
+  const lines = await warnings(() => capture(scenario, page => assert.rejects(ready(page, scenario, viewport), /\[Readiness: CSV tables\] Capture readiness exceeded 1500ms/),
+    viewport, page => page.route(`${origin}/page`, route => ++documents > 1 ? route.abort('failed') : route.fallback())));
+  assert.ok(lines.some(line => /failed-retry-reload: the reload for the retry failed \(.*net::ERR_FAILED.*\); reporting the first failure/.test(line)), lines.join('\n'));
+  assert.equal(report(scenario.label).outcome, 'readiness-failure');
 });
 
 test('confirmed broken images remain in full-page captures while other images and layout finish settling', async () => {
@@ -880,16 +940,20 @@ test('Backstop authentication reports missing protected-target credentials witho
   assert.doesNotMatch(protectedTarget.config, /private-fixture/);
   // Production is public. Stage uses the credentials only when they are set,
   // so local runs without them still work.
+  // Stage without credentials warns that CI may get 503 responses.
   for (const [target, host] of [['test', 'stage.mass.gov'], ['prod', 'www.mass.gov']]) {
-    const { stdout: publicTarget } = await load(target);
+    const { stdout: publicTarget, stderr } = await load(target);
     assert.deepEqual({ ...JSON.parse(publicTarget), config: undefined }, { host, user: '', pass: '', httpAuth: false, config: undefined });
+    if (target === 'test') assert.match(stderr, /LOWER_ENVIR_AUTH_USER and LOWER_ENVIR_AUTH_PASS are not set\. stage\.mass\.gov may answer unauthenticated requests from CircleCI with 503/);
+    else assert.equal(stderr, '');
   }
   const values = { LOWER_ENVIR_AUTH_USER: 'private-fixture-user', LOWER_ENVIR_AUTH_PASS: 'private-fixture-pass' };
   for (const [target, host, httpAuth] of [['test', 'stage.mass.gov', true], ['prod', 'www.mass.gov', false]]) {
-    const { stdout: withCredentials } = await load(target, values);
+    const { stdout: withCredentials, stderr } = await load(target, values);
     const parsed = JSON.parse(withCredentials);
     assert.deepEqual({ ...parsed, config: undefined }, { host, user: '', pass: '', httpAuth, config: undefined });
     assert.doesNotMatch(parsed.config, /private-fixture/);
+    assert.equal(stderr, '');
   }
   await assert.rejects(load('tugboat', {}).then(() => {}), /--tugboat must be specified/);
   const embedded = promisify(execFile)(process.execPath, ['-e', script, '--', '--target=tugboat', '--tugboat=https://user:secret@preview.example.test'], { env });

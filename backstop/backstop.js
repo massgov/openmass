@@ -39,6 +39,9 @@ switch (target) {
     // when they are configured; local runs without them still work.
     base = 'https://stage.mass.gov';
     httpAuth = require('./scripts/auth').available();
+    if (!httpAuth) {
+      console.warn('[Backstop] LOWER_ENVIR_AUTH_USER and LOWER_ENVIR_AUTH_PASS are not set. stage.mass.gov may answer unauthenticated requests from CircleCI with 503; set them for CI runs.');
+    }
     break;
   case 'tugboat': {
     const tugboat = process.argv.filter(arg => arg.match(/^--tugboat=/))

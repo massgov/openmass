@@ -136,7 +136,9 @@ function monitor(page, scenario, viewport, isReference, config = {}) {
   });
   page.on('requestfailed', request => {
     if (request.isNavigationRequest()) capture.frameResponses.set(request.frame(), { error: request.failure()?.errorText });
-    if (request.resourceType() === 'stylesheet') capture.stylesheets.set(request.url(), { error: request.failure()?.errorText });
+    // Chromium also reports an HTTP error stylesheet as failed (net::ERR_ABORTED)
+    // after its response; keep the status, which decides whether to retry.
+    if (request.resourceType() === 'stylesheet') capture.stylesheets.set(request.url(), { ...capture.stylesheets.get(request.url()), error: request.failure()?.errorText });
     if (!capture.blocked.has(request.url())) capture.requests.push({ type: request.resourceType(), url: safeUrl(request.url()), error: request.failure()?.errorText });
   });
   // Do not serialize console arguments: Tableau tokens can appear in SDK logs.
@@ -268,9 +270,11 @@ async function styles(page, scenario, { timeout, attempt } = {}) {
     const responses = captures.get(page)?.stylesheets;
     for (const link of links) {
       const response = responses?.get(link.url);
-      if (response && (response.error || response.status >= 400 || !/text\/css/i.test(response.contentType))) {
-        throw new Error(`Stylesheet failed: ${safeUrl(link.url)} (${response.error || response.status})`);
-      }
+      // An HTTP error or the wrong content type fails at once. Only a network
+      // error without a response carries net::ERR_ and is retried.
+      if (response?.status >= 400) throw new Error(`Stylesheet failed: ${safeUrl(link.url)} (HTTP ${response.status})`);
+      if (response?.status && !/text\/css/i.test(response.contentType)) throw new Error(`Stylesheet failed: ${safeUrl(link.url)} (content type ${response.contentType || 'missing'})`);
+      if (response?.error) throw new Error(`Stylesheet failed: ${safeUrl(link.url)} (${response.error})`);
     }
     if (links.length && links.every(link => link.sheet && (/^(data:|blob:)/.test(link.url) || responses?.has(link.url)))) return;
     await page.waitForTimeout(100);
@@ -888,7 +892,12 @@ async function guard(page, scenario, action, { retries = scenario.captureRetries
         const message = safeMessage(error.message);
         capture?.retries.push({ stage, error: message });
         console.warn(`[Readiness] ${scenario.label}: ${stage} failed (${message}); reloading for one more attempt`);
-        if (await page.reload({ waitUntil: 'domcontentloaded' }).then(() => true, () => false)) continue;
+        try {
+          await page.reload({ waitUntil: 'domcontentloaded' });
+          continue;
+        } catch (reloadError) {
+          console.warn(`[Readiness] ${scenario.label}: the reload for the retry failed (${safeMessage(reloadError.message.split('\n')[0])}); reporting the first failure`);
+        }
       }
       // Browser errors can include credential-bearing URLs. Persist our own
       // stage and sanitized state rather than SDK error stacks or DOM HTML.

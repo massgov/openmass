@@ -2,8 +2,11 @@ const { chromium } = require('playwright');
 const config = require('../backstop');
 const before = require('./before');
 const readiness = require('./readiness');
+const { safeMessage } = require('./diagnostic-utils');
 
-async function preflight() {
+// Each stylesheet check is bounded, so a hanging stylesheet uses up one of the
+// six checks instead of the whole preflight.
+async function preflight({ stylesheetTimeout = 10000 } = {}) {
   const representative = config.scenarios.find(scenario => scenario.label === 'Homepage') ||
     config.scenarios.find(scenario => (scenario.expectedStatus ?? 200) === 200);
   if (!representative) throw new Error('No representative page configured for readiness checks');
@@ -17,18 +20,22 @@ async function preflight() {
       page.setDefaultTimeout(10000);
       page.setDefaultNavigationTimeout(15000);
       let consecutive = 0;
-      for (let attempt = 1; attempt <= 6; attempt++) {
+      for (let check = 1; check <= 6; check++) {
+        let stage = 'document';
         try {
           await step('preflight document', async () => {
             const response = await page.goto(scenario.url, { waitUntil: 'domcontentloaded' });
             if (response.status() !== 200) throw new Error(`Representative page returned HTTP ${response.status()}`);
           });
-          await step('preflight stylesheets', () => readiness.styles(page, scenario, { timeout: 10000, attempt }));
+          stage = 'stylesheets';
+          await step('preflight stylesheets', () => readiness.styles(page, scenario, { timeout: stylesheetTimeout, attempt }));
           consecutive++;
           if (consecutive === 2) return { consecutiveSuccessfulChecks: consecutive };
         } catch (error) {
           consecutive = 0;
-          console.warn(`[Readiness] Preflight attempt ${attempt} failed (${error.name})`);
+          // The first line carries the status or the failed check; URLs and
+          // tokens in it are redacted.
+          console.warn(`[Readiness] Preflight attempt ${check} failed at the ${stage} check: ${safeMessage(`${error.name}: ${error.message.split('\n')[0]}`)}`);
         }
         await page.waitForTimeout(1000);
       }
