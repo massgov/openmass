@@ -4,12 +4,12 @@ namespace Drupal\Tests\mass_hierarchy\ExistingSite;
 
 use Drupal\mass_content_moderation\MassModeration;
 use Drupal\taxonomy\Entity\Term;
-use MassGov\Dtt\MassExistingSiteSelenium2DriverTestBase;
+use weitzman\DrupalTestTraits\ExistingSiteSelenium2DriverTestBase;
 
 /**
  * Tests Hierachy tab.
  */
-class HierarchyTest extends MassExistingSiteSelenium2DriverTestBase {
+class HierarchyTest extends ExistingSiteSelenium2DriverTestBase {
 
   /**
    * Organization page whose Permission Group the test users belong to.
