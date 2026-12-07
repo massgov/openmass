@@ -13,7 +13,7 @@ async function preflight() {
     const context = await browser.newContext({ ignoreHTTPSErrors: true });
     const page = await context.newPage();
     await before(page, scenario, config.viewports[0], false, context);
-    await readiness.guard(page, scenario, async step => {
+    await readiness.guard(page, scenario, async (step, attempt) => {
       page.setDefaultTimeout(10000);
       page.setDefaultNavigationTimeout(15000);
       let consecutive = 0;
@@ -23,7 +23,7 @@ async function preflight() {
             const response = await page.goto(scenario.url, { waitUntil: 'domcontentloaded' });
             if (response.status() !== 200) throw new Error(`Representative page returned HTTP ${response.status()}`);
           });
-          await step('preflight stylesheets', () => readiness.styles(page, scenario, { timeout: 10000 }));
+          await step('preflight stylesheets', () => readiness.styles(page, scenario, { timeout: 10000, attempt }));
           consecutive++;
           if (consecutive === 2) return { consecutiveSuccessfulChecks: consecutive };
         } catch (error) {

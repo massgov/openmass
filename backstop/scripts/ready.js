@@ -2,16 +2,18 @@ const readiness = require('./readiness');
 
 module.exports = async (page, scenario, viewport) => {
   console.log(`SCENARIO > ${scenario.label}: ${viewport.label}`);
-  return readiness.guard(page, scenario, async step => {
+  // The attempt object belongs to this attempt only; every readiness function
+  // gets it explicitly, so an abandoned attempt cannot act on a retried page.
+  return readiness.guard(page, scenario, async (step, attempt) => {
     await step('navigation', () => readiness.navigation(page, scenario));
     // A navigation retry restores the DOM, so apply removals again before measuring.
-    await page.evaluate(selectors => selectors.forEach(selector => {
+    await step('removed selectors', () => page.evaluate(selectors => selectors.forEach(selector => {
       document.querySelectorAll(selector).forEach(element => element.remove());
-    }), scenario.removeSelectors || []);
-    await step('stylesheets', () => readiness.styles(page, scenario));
-    if (scenario.label === 'Homepage') await step('homepage banner', () => readiness.homepageBanner(page));
+    }), scenario.removeSelectors || []));
+    await step('stylesheets', () => readiness.styles(page, scenario, { attempt }));
+    if (scenario.label === 'Homepage') await step('homepage banner', () => readiness.homepageBanner(page, attempt));
 
-    await page.addStyleTag({
+    await step('capture styles', () => page.addStyleTag({
       content: `
         /* Disable animations. A zero duration only affects transitions that
            start later; removing the property also ends running transitions. */
@@ -64,9 +66,9 @@ module.exports = async (page, scenario, viewport) => {
           padding-top: 0 !important;
         }
       `,
-    });
+    }));
 
-    await page.evaluate(async () => {
+    await step('homepage masks', () => page.evaluate(async () => {
       // These masks cover changing homepage content. Other pages reuse the
       // same components and must retain their real content for comparison.
       if (!document.body.classList.contains('is-front')) return;
@@ -82,24 +84,24 @@ module.exports = async (page, scenario, viewport) => {
       document.querySelectorAll('.ma__stacked-row__section .ma__key-actions .ma__callout-link .ma__callout-link__container .ma__callout-link__text').forEach(function (e) {
         e.innerText = 'Featured service link text';
       });
-    });
+    }));
 
     const news = await step('homepage news', () => require('./homepage-news')(page));
     if (news.state !== 'not-homepage') readiness.note(page, 'homepageNews', news);
     if (news.state === 'masked' || news.state === 'skipped') console.warn(`[Homepage news] ${news.state}: ${news.reason}`);
-    await step('lazy loading', () => readiness.scrollPage(page));
-    await step('table of contents', () => readiness.tableOfContents(page));
-    await step('video placeholders', () => readiness.videoPlayers(page));
+    await step('lazy loading', () => readiness.scrollPage(page, attempt));
+    await step('table of contents', () => readiness.tableOfContents(page, attempt));
+    await step('video placeholders', () => readiness.videoPlayers(page, attempt));
 
     await step('embeds and page elements', async () => {
       // Wait for Caspio embeds (a third-party service) to finish loading.
-      await step('Caspio embeds', () => readiness.thirdPartyWidget(page, scenario, 'caspio', () => document.querySelectorAll('.ma__caspio form').length === document.querySelectorAll('.ma__caspio').length));
+      await step('Caspio embeds', () => readiness.thirdPartyWidget(page, scenario, 'caspio', () => document.querySelectorAll('.ma__caspio form').length === document.querySelectorAll('.ma__caspio').length, attempt));
 
       // Wait for Papa.parse in the csv_field module to complete.
       await step('CSV tables', () => page.waitForFunction(() => document.querySelectorAll('.csv-table').length === 0));
 
       // Wait for iFrame resizer.
-      await step('iframe resizing', () => readiness.iframeResizing(page, scenario));
+      await step('iframe resizing', () => readiness.iframeResizing(page, scenario, attempt));
 
       switch (scenario.label) {
         case 'InfoDetails1':
@@ -119,7 +121,7 @@ module.exports = async (page, scenario, viewport) => {
         case 'CampaignLandingHeaderSolidColor':
         case 'CampaignLandingHeaderVideo':
         case 'CampaignLandingHeaderBg':
-          await page.addStyleTag({
+          await step('campaign card styles', () => page.addStyleTag({
             content: `
               @media (min-width: 768px) {
               .ma__card {
@@ -131,7 +133,7 @@ module.exports = async (page, scenario, viewport) => {
                 }
               }
         `,
-          });
+          }));
 
           break;
       }
@@ -151,14 +153,14 @@ module.exports = async (page, scenario, viewport) => {
     // Footer interactions and lazy loading can leave the page scrolled, changing
     // banner parallax/crops. Always settle at the capture's starting position.
     await step('capture position', () => resetCapturePosition(page, viewport));
-    const state = await step('images, fonts, Tableau and layout', () => readiness.assets(page, scenario));
+    const state = await step('images, fonts, Tableau and layout', () => readiness.assets(page, scenario, { attempt }));
     // Failed third-party embeds become placeholders listed in diagnostics.
-    await step('unavailable Tableau embeds', () => readiness.tableauPlaceholders(page));
-    const iframeCount = await step('content iframes', () => readiness.contentIframeSnapshots(page, scenario));
+    await step('unavailable Tableau embeds', () => readiness.tableauPlaceholders(page, attempt));
+    const iframeCount = await step('content iframes', () => readiness.contentIframeSnapshots(page, scenario, attempt));
     if (!state.tableaus.length && !iframeCount) return state;
-    if (state.tableaus.some(viz => viz.state === 'ready')) await step('Tableau chart screenshots', () => readiness.tableauSnapshots(page));
+    if (state.tableaus.some(viz => viz.state === 'ready')) await step('Tableau chart screenshots', () => readiness.tableauSnapshots(page, attempt));
     await step('final capture position', () => resetCapturePosition(page, viewport));
-    return step('final layout', () => readiness.assets(page, scenario));
+    return step('final layout', () => readiness.assets(page, scenario, { attempt }));
   });
 };
 

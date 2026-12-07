@@ -1589,11 +1589,25 @@ test('a timeout gets one more attempt on a reloaded page, and the abandoned atte
     response.end(html(requests <= 2 ? '<div class="csv-table">Loading CSV</div>' : '<p>Loaded</p>'));
     return true;
   };
-  const scenario = { label: 'retried-capture', url: `${origin}/page`, captureTimeout: 1500 };
-  await capture(scenario, async page => {
-    await ready(page, scenario, viewport);
-    assert.equal(await page.locator('p').textContent(), 'Loaded');
-  });
+  const scenario = { label: 'retried-capture', url: `${origin}/page`, captureTimeout: 3000 };
+  // The abandoned attempt is waiting for the CSV table when the page reloads.
+  // The reloaded document has none, so that wait ends; the attempt must stop
+  // there instead of running the later steps on the new page.
+  const resizing = readiness.iframeResizing;
+  const attempts = [];
+  readiness.iframeResizing = (page, scenario, attempt) => {
+    attempts.push(attempt);
+    return resizing(page, scenario, attempt);
+  };
+  try {
+    await capture(scenario, async page => {
+      await ready(page, scenario, viewport);
+      assert.equal(await page.locator('p').textContent(), 'Loaded');
+      await page.waitForTimeout(500);
+    });
+  } finally { readiness.iframeResizing = resizing; }
+  assert.equal(attempts.length, 1, 'Only the second attempt may reach the steps after the CSV tables');
+  assert.equal(attempts[0].signal.aborted, false);
   assert.equal(requests, 3);
   const result = report(scenario.label);
   assert.equal(result.outcome, 'ready');
@@ -1611,6 +1625,53 @@ test('a timeout gets one more attempt on a reloaded page, and the abandoned atte
   assert.equal(requests, 3);
   assert.equal(report(scenario.label).outcome, 'readiness-failure');
   assert.equal(report(scenario.label).retries.length, 1);
+});
+
+test('an abandoned attempt leaves the retried page and its diagnostics alone', async () => {
+  let documents = 0;
+  handle = (request, response) => {
+    if (request.url === '/busy-frame') { response.writeHead(200, { 'content-type': 'text/html' }); response.end('<!doctype html><div aria-busy="true">Loading</div>'); return true; }
+    if (request.url !== '/page') return false;
+    documents++;
+    response.writeHead(200, { 'content-type': 'text/html' });
+    // Request 1 is the warmup. The first browser document waits for a frame
+    // that never finishes, until the capture deadline. The reloaded document
+    // hides that frame, so the second attempt never processes it: anything
+    // set on it can only come from the abandoned attempt.
+    response.end(html(`<div class="ma__iframe__container"${documents > 2 ? ' style="display:none"' : ''}><iframe title="Busy" width="300" height="100" src="/busy-frame"></iframe></div>`));
+    return true;
+  };
+  const scenario = { label: 'abandoned-attempt', url: `${origin}/page`, captureTimeout: 3000 };
+  await capture(scenario, async page => {
+    await ready(page, scenario, viewport);
+    // Give the abandoned attempt time to act if it were still running.
+    await page.waitForTimeout(1000);
+    assert.deepEqual(await page.locator('iframe').evaluate(element => ({ ...element.dataset })), {});
+    assert.equal(await page.locator('[data-backstop-iframe-placeholder], img[data-backstop-iframe-snapshot]').count(), 0);
+  });
+  const result = report(scenario.label);
+  assert.equal(result.outcome, 'ready');
+  assert.deepEqual(result.retries.map(retry => retry.stage), ['content iframes']);
+  assert.deepEqual(result.embedFailures, []);
+});
+
+test('embed failures of an abandoned attempt are not reported for the attempt that replaced it', async () => {
+  let documents = 0;
+  handle = (request, response) => {
+    if (request.url !== '/page') return false;
+    documents++;
+    response.writeHead(200, { 'content-type': 'text/html' });
+    // Request 1 is the warmup. The first browser document has a stuck Caspio
+    // widget and a CSV table that never finishes; the reloaded one has neither.
+    response.end(html(documents <= 2 ? '<div class="ma__caspio">Loading form</div><div class="csv-table">Loading CSV</div>' : '<p>Loaded</p>'));
+    return true;
+  };
+  const scenario = { label: 'reset-embed-failures', url: `${origin}/page`, captureTimeout: 3000, embedTimeout: 300 };
+  await capture(scenario, page => ready(page, scenario, viewport));
+  const result = report(scenario.label);
+  assert.equal(result.outcome, 'ready');
+  assert.deepEqual(result.retries.map(retry => retry.stage), ['CSV tables']);
+  assert.deepEqual(result.embedFailures, []);
 });
 
 test('a hanging stylesheet ends one stylesheet check at its timeout so the caller can retry', async () => {
