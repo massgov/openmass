@@ -754,7 +754,67 @@ test('a Tableau load error becomes a placeholder, while a failure message render
   const result = report(scenario.label);
   assert.equal(result.outcome, 'ready');
   assert.deepEqual(result.state.tableaus.map(viz => viz.state), ['placeholder', 'site-error', 'ready']);
-  assert.deepEqual(result.embedFailures, [{ type: 'tableau', source: 'https://tableau.example.test/views/broken', reason: 'error' }]);
+  assert.deepEqual(result.embedFailures, [
+    { type: 'tableau', source: 'https://tableau.example.test/views/broken', reason: 'error' },
+    { type: 'tableau', source: `${origin}/page`, reason: 'site-error' }
+  ]);
+});
+
+test('the Tableau deadline counts time without progress, so visualizations that load one after another all finish', async () => {
+  handle = (request, response) => {
+    if (request.url !== '/page') return false;
+    response.writeHead(200, { 'content-type': 'text/html' });
+    response.end(html([1, 2, 3].map(index => `<div class="ma_tableau_container"><tableau-viz id="viz-${index}">Chart ${index}</tableau-viz></div>`).join(''), `
+      [1, 2, 3].forEach(index => setTimeout(() => document.querySelector('#viz-' + index).dispatchEvent(new Event('firstinteractive')), index * 600));
+    `));
+    return true;
+  };
+  // Together the charts take longer than tableauTimeout; no gap between two
+  // of them does.
+  const scenario = { label: 'tableau-progress', url: `${origin}/page`, captureTimeout: 6000, tableauTimeout: 1000 };
+  await capture(scenario, page => ready(page, scenario, viewport));
+  const result = report(scenario.label);
+  assert.equal(result.outcome, 'ready');
+  assert.deepEqual(result.state.tableaus.map(viz => viz.state), ['ready', 'ready', 'ready']);
+  assert.deepEqual(result.embedFailures, []);
+});
+
+test('a Tableau visualization the site never starts fails the capture, unless the Tableau API is missing or a stuck one holds the queue', async () => {
+  let content;
+  handle = (request, response) => {
+    if (request.url !== '/page') return false;
+    response.writeHead(200, { 'content-type': 'text/html' });
+    response.end(html(content));
+    return true;
+  };
+  const placeholder = name => `<div class="ma_tableau_container tableau-connected-apps" style="width:300px;height:100px"><div class="ma_tableau_placeholder" data-tableau-url="https://tableau.example.test/views/${name}" data-token-url="/token"></div></div>`;
+  const api = "<script>customElements.define('tableau-viz', class extends HTMLElement {});</script>";
+  const scenario = { label: 'tableau-never-started', url: `${origin}/page`, captureTimeout: 5000, tableauTimeout: 500 };
+  // The API is there, but nothing replaces the placeholder: our loader failed.
+  content = placeholder('never') + api;
+  await capture(scenario, page => assert.rejects(ready(page, scenario, viewport), /Readiness: images, fonts, Tableau and layout\] Tableau visualizations never started .*tableau\.example\.test\/views\/never/));
+  const failure = report(scenario.label);
+  assert.equal(failure.outcome, 'readiness-failure');
+  assert.deepEqual(failure.retries, [], 'A first-party failure is not retried');
+  assert.equal(failure.state.tableaus[0].started, false);
+  // Without the API (public.tableau.com did not load) it is a third-party failure.
+  content = placeholder('never');
+  await capture(scenario, async page => {
+    await ready(page, scenario, viewport);
+    assert.equal(await page.locator('[data-backstop-tableau-placeholder]').count(), 1);
+  });
+  let result = report(scenario.label);
+  assert.equal(result.outcome, 'ready');
+  assert.deepEqual(result.embedFailures, [{ type: 'tableau', source: 'https://tableau.example.test/views/never', reason: 'api-unavailable' }]);
+  // A visualization that started and is stuck holds the queue behind it.
+  content = placeholder('stuck').replace(/<div class="ma_tableau_placeholder"[^>]*><\/div>/, '<tableau-viz src="https://tableau.example.test/views/stuck"></tableau-viz>') + placeholder('queued') + api;
+  await capture(scenario, page => ready(page, scenario, viewport));
+  result = report(scenario.label);
+  assert.equal(result.outcome, 'ready');
+  assert.deepEqual(result.embedFailures.map(failure => [failure.source, failure.reason]), [
+    ['https://tableau.example.test/views/stuck', 'timeout'],
+    ['https://tableau.example.test/views/queued', 'timeout']
+  ]);
 });
 
 test('removing a Tableau placeholder during a failed token fetch does not stop the next visualization loading', async () => {

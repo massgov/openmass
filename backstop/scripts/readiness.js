@@ -332,22 +332,28 @@ async function videoPlayers(page, attempt) {
 // Tableau is a third-party embed. A visualization that reported an error or
 // made no progress is covered with a placeholder and listed in diagnostics,
 // instead of failing the whole capture. A failure message rendered by the site
-// itself (.ma_tableau_error) stays visible as page content.
+// itself (.ma_tableau_error, for example when the token endpoint fails) stays
+// visible as page content and is listed with the reason site-error.
 async function tableauPlaceholders(page, attempt = createAttempt()) {
   const { signal } = attempt;
   check(signal);
   const failures = await page.evaluate(() => {
     const visible = element => element.getClientRects().length && getComputedStyle(element).visibility !== 'hidden';
     return [...document.querySelectorAll('.ma_tableau_container')].filter(visible).flatMap(container => {
-      if (container.dataset.backstopTableauState || container.querySelector('.ma_tableau_error')) return [];
-      const state = container.dataset.backstopTableauTimeout ? 'timeout' : container.dataset.tableauState;
-      if (state !== 'error' && state !== 'timeout') return [];
+      if (container.dataset.backstopTableauState) return [];
       const embed = container.querySelector('iframe, tableau-viz, [data-tableau-url]');
       const source = embed?.getAttribute('src') || embed?.dataset?.tableauUrl || '';
+      if (container.querySelector('.ma_tableau_error')) {
+        container.dataset.backstopTableauState = 'site-error';
+        return [{ type: 'tableau', source, reason: 'site-error' }];
+      }
+      // timeout or api-unavailable, set by markStuckTableau().
+      const reason = container.dataset.backstopTableauTimeout || (container.dataset.tableauState === 'error' ? 'error' : '');
+      if (!reason) return [];
       // Keep the container and its layout; hide the partial visualization.
       [...container.children].forEach(child => child.style.setProperty('visibility', 'hidden', 'important'));
       container.dataset.backstopTableauState = 'placeholder';
-      return [{ type: 'tableau', source, reason: state }];
+      return [{ type: 'tableau', source, reason }];
     });
   });
   for (const container of await page.$$('.ma_tableau_container[data-backstop-tableau-state="placeholder"]:not([data-backstop-tableau-covered])')) {
@@ -358,7 +364,7 @@ async function tableauPlaceholders(page, attempt = createAttempt()) {
   check(signal);
   for (const failure of failures) {
     attempt.embedFailures.push({ ...failure, source: safeUrl(new URL(failure.source || page.url(), page.url()).href) });
-    console.warn(`[Embed] ${captures.get(page)?.scenario}: Tableau ${failure.reason}; captured as a placeholder`);
+    console.warn(`[Embed] ${captures.get(page)?.scenario}: Tableau ${failure.reason}; ${failure.reason === 'site-error' ? 'the site\'s message is captured' : 'captured as a placeholder'}`);
   }
   return failures.length;
 }
@@ -587,6 +593,39 @@ async function contentIframeSnapshots(page, scenario = {}, attempt = createAttem
   return count;
 }
 
+// Serializable browser function: marks the visible Tableau visualizations
+// that are still loading at the Tableau deadline as stuck, and returns the
+// ones the site never started although the Tableau API is there. The API
+// comes from public.tableau.com and is third-party; starting a visualization
+// is our code (tableau_token_handler.js for v3, tableau_settings.js for v2).
+function markStuckTableau() {
+  const visible = element => element.getClientRects().length && getComputedStyle(element).visibility !== 'hidden';
+  const loading = [...document.querySelectorAll('.ma_tableau_container')].filter(container => visible(container) &&
+    !container.dataset.backstopTableauState && !container.dataset.backstopTableauTimeout &&
+    !container.querySelector('.ma_tableau_error') && (container.dataset.tableauState || 'loading') === 'loading');
+  const connected = container => container.classList.contains('tableau-connected-apps') || !!container.querySelector('.ma_tableau_placeholder');
+  const started = container => !!container.dataset.tableauState || !!container.querySelector('tableau-viz, iframe');
+  // v3 loads one visualization at a time, so one that started and is stuck
+  // holds back the ones after it.
+  const queueHeld = loading.some(container => connected(container) && started(container));
+  const neverStarted = [];
+  for (const container of loading) {
+    if (!started(container)) {
+      const api = connected(container) ? !!customElements.get('tableau-viz') : typeof window.tableau?.Viz === 'function';
+      if (!api) {
+        container.dataset.backstopTableauTimeout = 'api-unavailable';
+        continue;
+      }
+      if (!connected(container) || !queueHeld) {
+        neverStarted.push(container.querySelector('[data-tableau-url]')?.dataset.tableauUrl || location.href);
+        continue;
+      }
+    }
+    container.dataset.backstopTableauTimeout = 'timeout';
+  }
+  return neverStarted;
+}
+
 // Serializable browser function shared by polling and failure diagnostics.
 function snapshot({ tableOfContentsOnly = false, thirdPartyImageTimeout = 10000 } = {}) {
   const visible = element => element.getClientRects().length && getComputedStyle(element).visibility !== 'hidden';
@@ -707,6 +746,9 @@ function snapshot({ tableOfContentsOnly = false, thirdPartyImageTimeout = 10000 
     element: describe(element),
     state: element.dataset.backstopTableauState || (element.querySelector('.ma_tableau_error') ? 'site-error'
       : element.dataset.backstopTableauTimeout ? 'timeout' : element.dataset.tableauState || 'loading'),
+    // The site created the visualization: a <tableau-viz> or iframe exists,
+    // or the v2 API reported it.
+    started: !!element.dataset.tableauState || !!element.querySelector('tableau-viz, iframe'),
     box: box(element),
     snapshots: element.querySelectorAll('img[data-backstop-tableau-snapshot]').length
   }));
@@ -755,11 +797,10 @@ async function assets(page, scenario, { stableFor = 1000, deadline, attempt } = 
     else if (state.tableaus.some(viz => viz.state === 'loading') && (Date.now() - tableauSince >= tableauTimeout || Date.now() >= attempt?.embedLimit)) {
       // No visualization changed state for tableauTimeout, or the capture
       // deadline is near: the rest are stuck.
-      await page.evaluate(() => document.querySelectorAll('.ma_tableau_container').forEach(container => {
-        if (!container.dataset.backstopTableauState && !container.querySelector('.ma_tableau_error') && (container.dataset.tableauState || 'loading') === 'loading') {
-          container.dataset.backstopTableauTimeout = 'true';
-        }
-      }));
+      const neverStarted = await page.evaluate(markStuckTableau);
+      if (neverStarted.length) {
+        throw new Error(`Tableau visualizations never started although the Tableau API loaded; the site's loader (tableau_token_handler.js or tableau_settings.js) did not run or failed: ${neverStarted.map(source => safeUrl(source)).join(', ')}`);
+      }
       continue;
     }
     // A confirmed failure is settled browser output for visual comparison.
