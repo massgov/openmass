@@ -1720,6 +1720,74 @@ test('a stalled third-party image is recorded and captured at its deadline inste
   assert.equal(result.state.images.find(image => image.element === 'local').thirdParty, false);
 });
 
+test('stalled images from the site or from www.mass.gov fail the capture, while images from other hosts such as forms.mass.gov are captured at their deadline', async () => {
+  let image;
+  const pending = [];
+  handle = (request, response) => {
+    if (request.url === '/stalled.svg') { pending.push(response); return true; }
+    if (request.url !== '/page') return false;
+    response.writeHead(200, { 'content-type': 'text/html' });
+    response.end(html(`<img id="image" width="100" height="40" src="${image}">`));
+    return true;
+  };
+  // Content links to production by absolute URL, so on stage the same image
+  // can come from www.mass.gov. It must be as strict as the site's own.
+  const prepare = page => Promise.all([page.route('https://www.mass.gov/**', () => {}), page.route('https://forms.mass.gov/**', () => {})]);
+  try {
+    for (const source of [`${origin}/stalled.svg`, 'https://www.mass.gov/files/stalled.svg']) {
+      image = source;
+      const scenario = { label: 'stalled-first-party-image', url: `${origin}/page`, captureTimeout: 2500, thirdPartyImageTimeout: 300, captureRetries: 0 };
+      await capture(scenario, page => assert.rejects(ready(page, scenario, viewport), /Capture readiness exceeded 2500ms/), viewport, prepare);
+      const result = report(scenario.label);
+      assert.equal(result.outcome, 'readiness-failure');
+      const state = result.state.images.find(entry => entry.element === 'image');
+      assert.deepEqual([state.source, state.thirdParty, state.state], [source, false, 'loading']);
+    }
+  } finally { pending.forEach(response => response.end()); }
+  image = 'https://forms.mass.gov/stalled.svg';
+  const scenario = { label: 'stalled-forms-image', url: `${origin}/page`, captureTimeout: 5000, thirdPartyImageTimeout: 300 };
+  await capture(scenario, page => ready(page, scenario, viewport), viewport, prepare);
+  const result = report(scenario.label);
+  assert.equal(result.outcome, 'ready');
+  assert.deepEqual(result.imageErrors.map(entry => [entry.source, entry.thirdParty]), [['https://forms.mass.gov/stalled.svg', true]]);
+});
+
+// Collects console.warn lines while task runs.
+async function warnings(task) {
+  const lines = [];
+  const original = console.warn;
+  console.warn = (...args) => { lines.push(args.join(' ')); };
+  try { await task(); } finally { console.warn = original; }
+  return lines;
+}
+
+test('soft outcomes print one warning line each, and image failures inside captured frames are listed', async () => {
+  handle = (request, response) => {
+    if (request.url !== '/page') return false;
+    response.writeHead(200, { 'content-type': 'text/html' });
+    response.end(html('<div class="ma__caspio">Loading form</div>' +
+      '<img id="remote" width="100" height="40" src="https://images.example.test/stalled.svg"><img id="other" width="100" height="40" src="https://images.example.test/other.svg">' +
+      '<div class="ma__iframe__container js-ma-responsive-iframe"><iframe title="Document" width="300" height="200" src="https://frames.example.test/document"></iframe></div>' +
+      homepageNewsFixture() + '<script>document.querySelector(".ma__image").remove()</script>', "document.body.classList.add('is-front');"));
+    return true;
+  };
+  const scenario = { label: 'soft-outcomes', url: `${origin}/page`, captureTimeout: 8000, embedTimeout: 500, thirdPartyImageTimeout: 500 };
+  const lines = await warnings(() => capture(scenario, page => ready(page, scenario, viewport), viewport, async page => {
+    await page.route('https://images.example.test/**', () => {});
+    await page.route('https://frames.example.test/**', route => route.request().url().endsWith('/missing.svg')
+      ? route.fulfill({ status: 404, body: '' })
+      : route.fulfill({ contentType: 'text/html', body: '<!doctype html><p>Embedded document</p><img width="20" height="20" src="/missing.svg">' }));
+  }));
+  const result = report(scenario.label);
+  assert.equal(result.outcome, 'ready');
+  for (const kind of ['[Embed]', '[Images]', '[Homepage news]']) {
+    assert.equal(lines.filter(line => line.startsWith(kind)).length, 1, `${kind} once in: ${lines.join('\n')}`);
+  }
+  assert.match(lines.find(line => line.startsWith('[Images]')), /3 image\(s\)/);
+  assert.ok(result.imageErrors.some(entry => entry.frame === 'https://frames.example.test/document' && entry.source === 'https://frames.example.test/missing.svg' && entry.status === 404));
+  assert.equal(result.state.iframes[0].snapshot, true);
+});
+
 test('a timeout gets one more attempt on a reloaded page, and the abandoned attempt stops', async () => {
   let requests = 0;
   handle = (request, response) => {

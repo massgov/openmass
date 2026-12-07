@@ -87,8 +87,8 @@ module.exports = async (page, scenario, viewport) => {
     }));
 
     const news = await step('homepage news', () => require('./homepage-news')(page));
+    // A masked or skipped section is printed with the capture summary.
     if (news.state !== 'not-homepage') readiness.note(page, 'homepageNews', news);
-    if (news.state === 'masked' || news.state === 'skipped') console.warn(`[Homepage news] ${news.state}: ${news.reason}`);
     await step('lazy loading', () => readiness.scrollPage(page, attempt));
     await step('table of contents', () => readiness.tableOfContents(page, attempt));
     await step('video placeholders', () => readiness.videoPlayers(page, attempt));
@@ -158,7 +158,7 @@ module.exports = async (page, scenario, viewport) => {
     await step('unavailable Tableau embeds', () => readiness.tableauPlaceholders(page, attempt));
     const iframeCount = await step('content iframes', () => readiness.contentIframeSnapshots(page, scenario, attempt));
     if (!state.tableaus.length && !iframeCount) return state;
-    if (state.tableaus.some(viz => viz.state === 'ready')) await step('Tableau chart screenshots', () => readiness.tableauSnapshots(page, attempt));
+    if (state.tableaus.some(viz => viz.state === 'ready')) await step('Tableau chart screenshots', () => readiness.tableauSnapshots(page, scenario, attempt));
     await step('final capture position', () => resetCapturePosition(page, viewport));
     return step('final layout', () => readiness.assets(page, scenario, { attempt }));
   });

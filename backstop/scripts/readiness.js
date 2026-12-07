@@ -16,6 +16,19 @@ const embedCaused = error => error?.embed === true || error?.name === 'TimeoutEr
 // Only timeouts and network errors are retried. Deterministic failures (a
 // stylesheet error, an unexpected status after navigation retries) are not.
 const retryable = error => error?.name === 'TimeoutError' || /net::ERR_/.test(error?.message || '');
+// Content links to production by absolute URL, so on stage, Tugboat or a
+// feature environment the same image or frame can come from www.mass.gov.
+// These hosts are first-party together with the host under test, so an
+// element is strict or soft in the same way on every target. forms.mass.gov
+// and all other hosts are third-party.
+const productionHosts = ['www.mass.gov', 'mass.gov'];
+const firstPartyHosts = page => [...new Set([new URL(page.url()).hostname, ...productionHosts])];
+const isExternal = (source, hosts) => {
+  try {
+    const url = new URL(source);
+    return /^https?:$/.test(url.protocol) && !hosts.includes(url.hostname);
+  } catch { return false; }
+};
 
 // guard() gives every readiness attempt its own attempt object and passes it
 // to the steps. Before it reloads the page for a retry, it aborts the signal
@@ -27,6 +40,8 @@ function createAttempt(scenario = {}) {
   const captureTimeout = scenario.captureTimeout ?? 90000;
   return {
     signal: { aborted: false },
+    // Image failures inside captured frames, kept for the diagnostics.
+    frameImages: [],
     embedTimeout: scenario.embedTimeout ?? 30000,
     // Waits for third-party content end here at the latest, which leaves the
     // rest of the capture deadline for the steps after the embeds.
@@ -99,7 +114,7 @@ function monitor(page, scenario, viewport, isReference, config = {}) {
     url: safeUrl(isReference && scenario.referenceUrl || scenario.url),
     expectedStatus: scenario.expectedStatus ?? 200,
     requests: [], errors: [], blocked: new Set(), stylesheets: new Map(), frameResponses: new WeakMap(),
-    embedFailures: [], retries: [],
+    embedFailures: [], frameImages: [], retries: [],
     // Redirects within the target origin that the browser followed without
     // the up-front credentials (see before.js), as diagnostics and as URLs.
     credentialRedirects: [], redirectHops: new Set(),
@@ -132,22 +147,47 @@ function monitor(page, scenario, viewport, isReference, config = {}) {
   return capture;
 }
 
+// An image that failed or timed out, for imageErrors. frame is the URL of
+// the captured iframe that contains it, if any.
+function imageError(capture, image, frame) {
+  const entry = { frame, element: image.element, source: image.source, thirdParty: image.thirdParty };
+  if (image.state === 'timeout') return { ...entry, error: 'Third-party image did not finish loading before its deadline' };
+  const failure = capture.requests.findLast(request => request.url === safeUrl(image.source));
+  return { ...entry, status: failure?.status, error: failure?.error || 'Image failed to load or decode' };
+}
+
 function save(page, details) {
   const capture = captures.get(page);
   if (!capture) return;
   capture.finished = true;
   fs.mkdirSync(capture.directory, { recursive: true });
-  const { directory, name, blocked, finished, stylesheets, frameResponses, redirectHops, ...diagnostic } = capture;
-  const imageErrors = (details.state?.images || []).filter(image => image.state === 'error' || image.state === 'timeout').map(image => {
-    if (image.state === 'timeout') {
-      return { element: image.element, source: image.source, thirdParty: true, error: 'Third-party image did not finish loading before its deadline' };
-    }
-    const failure = capture.requests.findLast(request => request.url === safeUrl(image.source));
-    return { element: image.element, source: image.source, thirdParty: image.thirdParty, status: failure?.status, error: failure?.error || 'Image failed to load or decode' };
-  });
+  const { directory, name, blocked, finished, stylesheets, frameResponses, redirectHops, frameImages, ...diagnostic } = capture;
+  const imageErrors = [
+    ...(details.state?.images || []).filter(image => image.state === 'error' || image.state === 'timeout').map(image => imageError(capture, image)),
+    ...frameImages.map(image => imageError(capture, image, safeUrl(image.frame)))
+  ];
   fs.writeFileSync(path.join(directory, `${name}.json`), JSON.stringify({ ...diagnostic, ...details, imageErrors }, redact, 2));
+  summarize(capture, imageErrors);
+}
+
+// Prints one warning line per kind of soft outcome of a capture, so the CI log
+// shows what the JSON diagnostics record. Retries are announced when they
+// happen.
+function summarize(capture, imageErrors) {
+  const label = `${capture.scenario} (${capture.viewport})`;
+  const list = items => items.slice(0, 3).join('; ') + (items.length > 3 ? `; and ${items.length - 3} more` : '');
+  if (capture.embedFailures.length) {
+    console.warn(`[Embed] ${label}: ${capture.embedFailures.length} third-party embed(s) captured as a placeholder or as they are: ${list(capture.embedFailures.map(failure => `${failure.type}${failure.source ? ` ${failure.source}` : ''} (${safeMessage(failure.reason)})`))}`);
+  }
+  if (imageErrors.length) {
+    const shown = source => String(source).startsWith('data:') ? '[inline image]' : safeUrl(source);
+    console.warn(`[Images] ${label}: ${imageErrors.length} image(s) failed or did not finish and are captured as they are: ${list(imageErrors.map(image => `${shown(image.source)} (${image.status || image.error})`))}`);
+  }
+  if (capture.homepageNews?.state === 'masked' || capture.homepageNews?.state === 'skipped') {
+    console.warn(`[Homepage news] ${label}: ${capture.homepageNews.state}: ${capture.homepageNews.reason}`);
+  }
   if (capture.credentialRedirects.length) {
-    console.warn(`[Auth] ${capture.scenario} (${capture.viewport}): ${capture.credentialRedirects.length} redirect(s) within the target origin were followed by the browser without the up-front credentials: ${capture.credentialRedirects.slice(0, 3).map(hop => `${hop.from} -> ${hop.to}`).join('; ')}`);
+    console.warn(`[Auth] ${label}: ${capture.credentialRedirects.length} redirect(s) within the target origin were followed by the browser without the up-front credentials: ${list(capture.credentialRedirects.map(hop => `${hop.from} -> ${hop.to}`))}`);
   }
 }
 
@@ -166,9 +206,7 @@ async function thirdPartyWidget(page, scenario, type, condition, attempt = creat
   } catch (error) {
     check(attempt.signal);
     if (error.name !== 'TimeoutError') throw error;
-    const reason = `Did not finish before the embed deadline (embedTimeout ${attempt.embedTimeout}ms)`;
-    attempt.embedFailures.push({ type, reason });
-    console.warn(`[Embed] ${captures.get(page)?.scenario}: ${type}: ${reason}; captured as it is`);
+    attempt.embedFailures.push({ type, reason: `Did not finish before the embed deadline (embedTimeout ${attempt.embedTimeout}ms)` });
   }
 }
 
@@ -364,19 +402,18 @@ async function tableauPlaceholders(page, attempt = createAttempt()) {
   check(signal);
   for (const failure of failures) {
     attempt.embedFailures.push({ ...failure, source: safeUrl(new URL(failure.source || page.url(), page.url()).href) });
-    console.warn(`[Embed] ${captures.get(page)?.scenario}: Tableau ${failure.reason}; ${failure.reason === 'site-error' ? 'the site\'s message is captured' : 'captured as a placeholder'}`);
   }
   return failures.length;
 }
 
-async function tableauSnapshots(page, attempt = createAttempt()) {
+async function tableauSnapshots(page, scenario = {}, attempt = createAttempt(scenario)) {
   for (const iframe of await page.$$('.ma_tableau_container:not([data-backstop-tableau-state]) iframe')) {
     check(attempt.signal);
     if (!await iframe.isVisible() || await iframe.getAttribute('data-backstop-tableau-snapshot')) continue;
     await iframe.scrollIntoViewIfNeeded();
     const frame = await iframe.contentFrame();
     if (!frame) throw new Error('Tableau frame was not attached');
-    await frameSnapshot(iframe, frame, '.ma_tableau_container', 'backstopTableauSnapshot', undefined, attempt);
+    await frameSnapshot(iframe, frame, { containerSelector: '.ma_tableau_container', marker: 'backstopTableauSnapshot', attempt, hosts: firstPartyHosts(page), thirdPartyImageTimeout: scenario.thirdPartyImageTimeout });
   }
 }
 
@@ -406,12 +443,14 @@ async function gravityForm(iframe, frame, deadline, attempt) {
   await iframe.evaluate(element => { element.dataset.backstopFormState = 'ready'; });
 }
 
-async function frameSnapshot(iframe, frame, containerSelector, marker, deadline, attempt) {
+async function frameSnapshot(iframe, frame, { containerSelector, marker, deadline, attempt, hosts, thirdPartyImageTimeout }) {
   // External frames aren't part of our monitored document/CSS responses. A
   // frame that has rendered gets two more seconds after the embed deadline to
-  // settle: that is capture work, not waiting for the embed.
-  await assets(frame, { skipStylesheets: true }, { stableFor: 500, deadline: deadline === undefined ? undefined : Math.max(deadline, Date.now() + 2000), attempt });
+  // settle: that is capture work, not waiting for the embed. Images inside
+  // the frame are first-party or third-party by the hosts of the page.
+  const state = await assets(frame, { skipStylesheets: true, thirdPartyImageTimeout }, { stableFor: 500, deadline: deadline === undefined ? undefined : Math.max(deadline, Date.now() + 2000), attempt, hosts });
   check(attempt.signal);
+  attempt.frameImages.push(...state.images.filter(image => image.state === 'error' || image.state === 'timeout').map(image => ({ ...image, frame: frame.url() })));
   await frame.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
   // Capture cross-origin content while visible: Chromium may omit it from
   // the full-page shot even when the embedded application has finished loading.
@@ -451,13 +490,14 @@ const resizeSelector = '.js-ma-responsive-iframe iframe[height=auto]:not([data-b
 // contentIframeSnapshots() covers them without waiting again.
 async function iframeResizing(page, scenario = {}, attempt = createAttempt(scenario)) {
   const { signal } = attempt;
+  const hosts = firstPartyHosts(page);
   let deadline;
   while (true) {
     check(signal);
-    const pending = await page.$$eval(resizeSelector, frames => frames.map(iframe => /^https?:/.test(iframe.src) && new URL(iframe.src).hostname !== location.hostname));
+    const pending = await page.$$eval(resizeSelector, frames => frames.map(iframe => iframe.src));
     if (!pending.length) return;
     deadline ??= embedDeadline(attempt);
-    if (Date.now() >= deadline && pending.every(external => external)) break;
+    if (Date.now() >= deadline && pending.every(source => isExternal(source, hosts))) break;
     await page.waitForTimeout(100);
   }
   // The parent script is ours (iframe_resizer_parent.js); the framed pages
@@ -472,10 +512,7 @@ async function iframeResizing(page, scenario = {}, attempt = createAttempt(scena
     iframe.dataset.backstopEmbedTimeout = reason;
     return iframe.src;
   }), reason);
-  for (const source of sources) {
-    attempt.embedFailures.push({ type: 'iframe', source: safeUrl(source), reason });
-    console.warn(`[Embed] ${captures.get(page)?.scenario}: ${safeUrl(source)} (${reason})`);
-  }
+  for (const source of sources) attempt.embedFailures.push({ type: 'iframe', source: safeUrl(source), reason });
 }
 
 // Sends a resize message from a pending frame, as iFrame Resizer's script in
@@ -520,7 +557,7 @@ async function contentIframeSnapshots(page, scenario = {}, attempt = createAttem
   let count = 0;
   const capture = captures.get(page);
   const { signal } = attempt;
-  const host = new URL(page.url()).hostname;
+  const hosts = firstPartyHosts(page);
   for (const iframe of await page.$$(contentIframeSelector)) {
     check(signal);
     if (!await iframe.isVisible() || await iframe.evaluate(element => element.matches('iframe[src*="vimeo.com/"], iframe[src*="youtube.com/"], iframe[src*="youtube-nocookie.com/"]') || !!element.closest('.ma_tableau_container'))) continue;
@@ -531,7 +568,7 @@ async function contentIframeSnapshots(page, scenario = {}, attempt = createAttem
       await iframe.evaluate(element => { element.dataset.backstopIframeState = 'blocked'; });
       continue;
     }
-    const external = /^https?:/.test(source) && new URL(source).hostname !== host;
+    const external = isExternal(source, hosts);
     await iframe.evaluate(element => { element.dataset.backstopIframeState = 'loading'; });
     try {
       // An embed that timed out in an earlier wait is not waited for again.
@@ -562,7 +599,7 @@ async function contentIframeSnapshots(page, scenario = {}, attempt = createAttem
       if (await iframe.evaluate(element => element.matches('.js-gf-iframe') && element.dataset.backstopIframeStatus !== '404')) {
         await gravityForm(iframe, frame, deadline, attempt);
       }
-      await frameSnapshot(iframe, frame, '.js-ma-responsive-iframe, .ma__iframe__container', 'backstopIframeSnapshot', deadline, attempt);
+      await frameSnapshot(iframe, frame, { containerSelector: '.js-ma-responsive-iframe, .ma__iframe__container', marker: 'backstopIframeSnapshot', deadline, attempt, hosts, thirdPartyImageTimeout: scenario.thirdPartyImageTimeout });
       check(signal);
       await iframe.evaluate(element => {
         element.dataset.backstopIframeState = element.dataset.backstopIframeStatus === '404' ? 'error-page' : 'ready';
@@ -580,10 +617,7 @@ async function contentIframeSnapshots(page, scenario = {}, attempt = createAttem
           element.dataset.backstopIframeReason = reason;
         }, reason);
         // A frame that timed out earlier was listed by that wait.
-        if (!timedOut) {
-          attempt.embedFailures.push({ type: 'iframe', source: safeUrl(source), reason });
-          console.warn(`[Embed] ${capture.scenario}: ${safeUrl(source)} (${reason}); captured as a placeholder`);
-        }
+        if (!timedOut) attempt.embedFailures.push({ type: 'iframe', source: safeUrl(source), reason });
         continue;
       }
       await iframe.evaluate(element => { element.dataset.backstopIframeState = 'error'; }).catch(() => {});
@@ -627,7 +661,7 @@ function markStuckTableau() {
 }
 
 // Serializable browser function shared by polling and failure diagnostics.
-function snapshot({ tableOfContentsOnly = false, thirdPartyImageTimeout = 10000 } = {}) {
+function snapshot({ tableOfContentsOnly = false, thirdPartyImageTimeout = 10000, firstPartyHosts = [location.hostname] } = {}) {
   const visible = element => element.getClientRects().length && getComputedStyle(element).visibility !== 'hidden';
   const describe = element => element.id || element.className?.baseVal || element.className || element.tagName;
   const box = element => {
@@ -668,12 +702,13 @@ function snapshot({ tableOfContentsOnly = false, thirdPartyImageTimeout = 10000 
   const cache = window.__backstopImageDecodes ||= new WeakMap();
   const backgrounds = window.__backstopBackgroundDecodes ||= new Map();
   const now = performance.now();
-  // Images not served by the site under test. A stalled request to another
-  // host must not hold the capture until the shared deadline.
+  // Images not served by the site under test or production (see
+  // productionHosts). A stalled request to another host must not hold the
+  // capture until the shared deadline.
   const thirdParty = source => {
     try {
       const url = new URL(source, document.baseURI);
-      return /^https?:$/.test(url.protocol) && url.hostname !== location.hostname;
+      return /^https?:$/.test(url.protocol) && !firstPartyHosts.includes(url.hostname);
     } catch { return false; }
   };
   const decode = (image, key, store) => {
@@ -775,7 +810,7 @@ async function tableOfContents(page, attempt) {
   }
 }
 
-async function assets(page, scenario, { stableFor = 1000, deadline, attempt } = {}) {
+async function assets(page, scenario, { stableFor = 1000, deadline, attempt, hosts = firstPartyHosts(page) } = {}) {
   const signal = attempt?.signal;
   // Visualizations load one after another, so measure progress, not age.
   const tableauTimeout = scenario.tableauTimeout ?? 30000;
@@ -786,7 +821,7 @@ async function assets(page, scenario, { stableFor = 1000, deadline, attempt } = 
   while (true) {
     check(signal);
     await styles(page, scenario, { attempt });
-    const state = await page.evaluate(snapshot, { thirdPartyImageTimeout: scenario.thirdPartyImageTimeout ?? 10000 });
+    const state = await page.evaluate(snapshot, { thirdPartyImageTimeout: scenario.thirdPartyImageTimeout ?? 10000, firstPartyHosts: hosts });
     check(signal);
     if (state.fontErrors.length) throw new Error(`Fonts failed to load: ${state.fontErrors.join(', ')}`);
     const progress = JSON.stringify(state.tableaus.map(viz => viz.state));
@@ -830,7 +865,7 @@ async function guard(page, scenario, action, { retries = scenario.captureRetries
     let stage = 'navigation';
     const attempt = createAttempt(scenario);
     // Diagnostics report the last attempt only.
-    if (capture) capture.embedFailures = attempt.embedFailures;
+    if (capture) Object.assign(capture, { embedFailures: attempt.embedFailures, frameImages: attempt.frameImages });
     const step = async (name, task) => {
       check(attempt.signal);
       stage = name;
@@ -859,7 +894,7 @@ async function guard(page, scenario, action, { retries = scenario.captureRetries
       // stage and sanitized state rather than SDK error stacks or DOM HTML.
       let diagnosticTimer;
       const state = await Promise.race([
-        page.evaluate(snapshot).catch(() => null),
+        page.evaluate(snapshot, { firstPartyHosts: firstPartyHosts(page) }).catch(() => null),
         new Promise(resolve => { diagnosticTimer = setTimeout(() => resolve(null), 2000); })
       ]);
       clearTimeout(diagnosticTimer);
