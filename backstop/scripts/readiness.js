@@ -233,9 +233,12 @@ async function warmup(context, url, expectedStatus = 200, { attempts = 3, delay 
   }
 }
 
-async function navigation(page, scenario, { attempts = 3, delay = 1000 } = {}) {
+async function navigation(page, scenario, { attempts = 3, delay = 1000, attempt: run } = {}) {
   const capture = captures.get(page);
+  // Each reload below is checked first: an attempt abandoned while it waits
+  // between navigation retries must not reload the retried page.
   for (let attempt = 1, hops = 0; ;) {
+    check(run?.signal);
     const status = capture?.navigation?.status;
     if (status === (scenario.expectedStatus ?? 200)) return;
     // The browser followed a redirect within the target origin without the
@@ -252,6 +255,7 @@ async function navigation(page, scenario, { attempts = 3, delay = 1000 } = {}) {
       throw new Error(`Expected HTTP ${scenario.expectedStatus ?? 200}, received ${status ?? 'no main document response'}`);
     }
     await pause(delay * 2 ** (attempt - 1));
+    check(run?.signal);
     attempt++;
     await page.reload({ waitUntil: 'domcontentloaded' });
   }
@@ -614,7 +618,7 @@ async function contentIframeSnapshots(page, scenario = {}, attempt = createAttem
       // An abandoned attempt stops here, before it changes anything.
       check(signal);
       if (!embedCaused(error)) throw error;
-      const reason = safeMessage(error.message);
+      const reason = safeMessage(error.message.split('\n')[0]);
       if (external) {
         await iframe.evaluate(coverWithPlaceholder, { label: 'Embedded content unavailable', marker: 'backstopIframePlaceholder' });
         await iframe.evaluate((element, reason) => {

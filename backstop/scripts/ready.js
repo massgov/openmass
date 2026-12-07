@@ -5,7 +5,7 @@ module.exports = async (page, scenario, viewport) => {
   // The attempt object belongs to this attempt only; every readiness function
   // gets it explicitly, so an abandoned attempt cannot act on a retried page.
   return readiness.guard(page, scenario, async (step, attempt) => {
-    await step('navigation', () => readiness.navigation(page, scenario));
+    await step('navigation', () => readiness.navigation(page, scenario, { attempt }));
     // A navigation retry restores the DOM, so apply removals again before measuring.
     await step('removed selectors', () => page.evaluate(selectors => selectors.forEach(selector => {
       document.querySelectorAll(selector).forEach(element => element.remove());

@@ -1929,6 +1929,30 @@ test('an abandoned attempt leaves the retried page and its diagnostics alone', a
   assert.deepEqual(result.embedFailures, []);
 });
 
+test('an attempt abandoned between navigation retries does not reload the retried page', async () => {
+  let requests = 0;
+  handle = (request, response) => {
+    if (request.url !== '/page') return false;
+    requests++;
+    // 1 is the warmup. The first browser document and the navigation retry
+    // get a 500; the reload for the second attempt and later get the page.
+    response.writeHead(requests === 2 || requests === 3 ? 500 : 200, { 'content-type': 'text/html' });
+    response.end(html('<p>Loaded</p>'));
+    return true;
+  };
+  // The capture deadline passes while the navigation step waits two seconds
+  // before its next reload.
+  const scenario = { label: 'abandoned-navigation', url: `${origin}/page`, captureTimeout: 1800 };
+  await capture(scenario, async page => {
+    await ready(page, scenario, viewport);
+    await page.waitForTimeout(2000);
+  });
+  assert.equal(requests, 4, 'The abandoned navigation step must not reload the page again');
+  const result = report(scenario.label);
+  assert.equal(result.outcome, 'ready');
+  assert.deepEqual(result.retries.map(retry => retry.stage), ['navigation']);
+});
+
 test('embed failures of an abandoned attempt are not reported for the attempt that replaced it', async () => {
   let documents = 0;
   handle = (request, response) => {
