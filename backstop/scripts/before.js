@@ -1,5 +1,42 @@
 const readiness = require('./readiness');
 const homepageNews = require('./homepage-news');
+const { safeUrl } = require('./diagnostic-utils');
+
+// Sends a target-origin request with the credentials and hands the response
+// to the browser as it is, redirects included. Playwright applies headers set
+// with route.fallback() or route.continue() to every redirect hop of the
+// request, including hops to other hosts, and never routes those hops. Here
+// Playwright fetches without following redirects, so the browser follows
+// Location itself and the header goes to the target origin only.
+async function authenticated(route, authorization, capture, origin) {
+  const request = route.request();
+  let response;
+  try {
+    response = await route.fetch({ headers: { ...request.headers(), authorization }, maxRedirects: 0, timeout: 0 });
+  } catch (error) {
+    // Report the failure the browser would have seen; this also ends the
+    // request when the page closes while it is pending.
+    const message = String(error.message);
+    const reason = /ECONNREFUSED/.test(message) ? 'connectionrefused'
+      : /ENOTFOUND|EAI_AGAIN/.test(message) ? 'namenotresolved'
+        : /ECONNRESET|socket hang up/.test(message) ? 'connectionreset' : 'failed';
+    return route.abort(reason).catch(() => {});
+  }
+  const location = response.headers().location;
+  if (response.status() >= 300 && response.status() < 400 && location) {
+    const next = new URL(location, request.url());
+    // A hop within the target origin is not routed either, so it goes without
+    // the up-front credentials. Targets that answer with a 401 challenge get
+    // them from the context credentials; readiness.navigation() reloads a
+    // main document whose redirect target rejected the hop.
+    if (next.origin === origin) {
+      next.hash = '';
+      capture.redirectHops.add(next.href);
+      capture.credentialRedirects.push({ type: request.resourceType(), from: safeUrl(request.url()), to: safeUrl(next.href) });
+    }
+  }
+  return route.fulfill({ response }).catch(() => {});
+}
 
 module.exports = async (page, scenario, viewport, isReference, browserContext, config = {}) => {
   const capture = readiness.monitor(page, scenario, viewport, isReference, config);
@@ -38,7 +75,7 @@ module.exports = async (page, scenario, viewport, isReference, browserContext, c
       return route.abort();
     }
     if (authorization && new URL(url).origin === target.origin) {
-      return route.fallback({ headers: { ...route.request().headers(), authorization } });
+      return authenticated(route, authorization, capture, target.origin);
     }
     return route.fallback();
   });

@@ -1,7 +1,7 @@
-// HTTP Basic credentials for protected Acquia environments. They are applied
-// to the browser context, scoped to the target origin, and are never placed in
-// scenario URLs: Backstop copies scenario URLs into report.json and config.js,
-// which CI stores as artifacts.
+// HTTP Basic credentials for protected Acquia environments. before.js sends
+// them to the target origin only and never places them in scenario URLs:
+// Backstop copies scenario URLs into report.json and config.js, which CI
+// stores as artifacts.
 const variables = ['LOWER_ENVIR_AUTH_USER', 'LOWER_ENVIR_AUTH_PASS'];
 
 function credentials(target) {

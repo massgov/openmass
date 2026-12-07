@@ -54,9 +54,10 @@ Existing query parameters and decision-tree fragments are preserved.
   requests from CircleCI with 503. If reference
   generation succeeded and the test stopped on missing credentials, keep those
   references and rerun only the test.
-  The credentials are applied to the browser context for the target origin only.
-  They are never added to scenario URLs, because Backstop copies those URLs into
-  `report.json` and the HTML report, which CircleCI stores as artifacts.
+  The credentials go to the target origin only and are never added to scenario
+  URLs, because Backstop copies those URLs into `report.json` and the HTML
+  report, which CircleCI stores as artifacts. See "Credentials" below for how
+  they are sent.
 - BackstopJS runs in DDEV's web container using the versions pinned in
   `package.json` and `yarn.lock`. Run `ddev yarn install --frozen-lockfile`
   before the first test. The `ddev backstop` command downloads the matching
@@ -112,6 +113,35 @@ With `--force-reference`, references come from `--reference` and test screenshot
 come from `--target` (`test` means stage.mass.gov). These references stay within
 the comparison job and do not update the shared production baseline.
 
+## Credentials
+
+Protected targets send HTTP credentials with the first request to the target
+origin, because some environments (stage) answer unauthenticated requests with
+503 instead of a 401 challenge:
+
+- Warmup requests use Playwright's API request context with an
+  `Authorization` header. It keeps the header on redirects within the target
+  origin and drops it on redirects to other origins.
+- In the browser, every request to the target origin (documents, styles,
+  scripts, images, frames) is sent by `route.fetch()` with the header and
+  without following redirects, and the response is handed to the browser with
+  `route.fulfill()`. Requests to other origins are never given the header.
+  Playwright would apply a header set with `route.fallback()` or
+  `route.continue()` to every redirect hop, including hops to other hosts, so
+  those are not used.
+- The browser follows a redirect itself, and Playwright does not route
+  redirect hops, so the hop carries no up-front credentials. A hop to another
+  origin therefore never sees them. A hop within the target origin gets them
+  from the browser context credentials (scoped to the target origin) when the
+  target answers with a 401 challenge. When it answers with something else,
+  such as stage's 503, readiness reloads the redirect target, which is a new
+  request and carries the header. Such redirects are listed under
+  `credentialRedirects` in diagnostics and print an `[Auth]` warning. A
+  stylesheet or image that redirects within stage would still fail, so point
+  scenarios and assets at final URLs where possible.
+- Request cookies (including `im-bypass`), cookies set by the site, and the
+  `mass-bypass-rate-limit` header behave as in a normal browser request.
+
 ## Capture readiness and diagnostics
 
 Reference and test captures use the same readiness checks. Each page must return
@@ -119,11 +149,6 @@ its configured `expectedStatus` (200 by default; the intentional 404 scenario
 sets 404). Warmup and actual browser navigation retry transient failures up to
 three times. Unexpected document 4xx responses and persistent document server
 errors fail capture.
-Protected targets send HTTP credentials with the first request to the target
-origin, for both browser navigation and warmup requests, because some
-environments answer with 503 instead of a 401 challenge. Credentials are never
-sent to other origins, and origin-scoped context credentials still answer 401
-challenges after same-origin redirects.
 
 `ready.js` has a shared 90-second deadline (`captureTimeout`, in milliseconds,
 can be overridden per scenario). Within that deadline it checks active linked

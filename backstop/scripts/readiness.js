@@ -65,6 +65,9 @@ function monitor(page, scenario, viewport, isReference, config = {}) {
     expectedStatus: scenario.expectedStatus ?? 200,
     requests: [], errors: [], blocked: new Set(), stylesheets: new Map(), frameResponses: new WeakMap(),
     embedFailures: [], retries: [],
+    // Redirects within the target origin that the browser followed without
+    // the up-front credentials (see before.js), as diagnostics and as URLs.
+    credentialRedirects: [], redirectHops: new Set(),
     directory: config.diagnosticsPath || path.resolve(__dirname, '../diagnostics'),
     name: `${isReference ? 'reference' : 'test'}-${scenario.label}-${viewport.label}`.replace(/[^a-zA-Z0-9_.-]/g, '_')
   };
@@ -99,7 +102,7 @@ function save(page, details) {
   if (!capture) return;
   capture.finished = true;
   fs.mkdirSync(capture.directory, { recursive: true });
-  const { directory, name, blocked, finished, stylesheets, frameResponses, signal, ...diagnostic } = capture;
+  const { directory, name, blocked, finished, stylesheets, frameResponses, redirectHops, signal, ...diagnostic } = capture;
   const imageErrors = (details.state?.images || []).filter(image => image.state === 'error' || image.state === 'timeout').map(image => {
     if (image.state === 'timeout') {
       return { element: image.element, source: image.source, thirdParty: true, error: 'Third-party image did not finish loading before its deadline' };
@@ -108,6 +111,9 @@ function save(page, details) {
     return { element: image.element, source: image.source, thirdParty: image.thirdParty, status: failure?.status, error: failure?.error || 'Image failed to load or decode' };
   });
   fs.writeFileSync(path.join(directory, `${name}.json`), JSON.stringify({ ...diagnostic, ...details, imageErrors }, redact, 2));
+  if (capture.credentialRedirects.length) {
+    console.warn(`[Auth] ${capture.scenario} (${capture.viewport}): ${capture.credentialRedirects.length} redirect(s) within the target origin were followed by the browser without the up-front credentials: ${capture.credentialRedirects.slice(0, 3).map(hop => `${hop.from} -> ${hop.to}`).join('; ')}`);
+  }
 }
 
 // Adds a value to the capture diagnostics, e.g. the homepage news outcome.
@@ -152,13 +158,24 @@ async function warmup(context, url, expectedStatus = 200, { attempts = 3, delay 
 
 async function navigation(page, scenario, { attempts = 3, delay = 1000 } = {}) {
   const capture = captures.get(page);
-  for (let attempt = 1; ; attempt++) {
+  for (let attempt = 1, hops = 0; ;) {
     const status = capture?.navigation?.status;
     if (status === (scenario.expectedStatus ?? 200)) return;
+    // The browser followed a redirect within the target origin without the
+    // credentials (see before.js), and the target rejected that hop, e.g.
+    // stage answers 503. A reload requests the redirect target itself, which
+    // goes through the route and carries the credentials.
+    const current = new URL(page.url());
+    current.hash = '';
+    if (capture?.redirectHops.delete(current.href) && hops++ < 5) {
+      await page.reload({ waitUntil: 'domcontentloaded' });
+      continue;
+    }
     if (status === undefined || !transient(status) || attempt >= attempts) {
       throw new Error(`Expected HTTP ${scenario.expectedStatus ?? 200}, received ${status ?? 'no main document response'}`);
     }
     await pause(delay * 2 ** (attempt - 1));
+    attempt++;
     await page.reload({ waitUntil: 'domcontentloaded' });
   }
 }

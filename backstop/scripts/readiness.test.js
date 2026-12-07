@@ -47,7 +47,11 @@ beforeTests(async () => {
   });
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
   origin = `http://127.0.0.1:${server.address().port}`;
-  browser = await chromium.launch({ headless: true, args: ['--no-sandbox'] });
+  // Every fixture server is on the loopback address. Chromium treats a
+  // document served by route.fulfill(), as before.js does for protected
+  // targets, as public and would block its requests to other loopback
+  // origins. Backstop's targets and their embeds are public hosts.
+  browser = await chromium.launch({ headless: true, args: ['--no-sandbox', '--disable-features=LocalNetworkAccessChecks'] });
 });
 
 after(async () => {
@@ -294,6 +298,102 @@ test('credentials go with the first request when the target answers 503 instead 
     }
     await new Promise(resolve => foreign.close(resolve));
   }
+});
+
+// Sets the fixture credentials for one test and restores the environment.
+async function withCredentials(values, task) {
+  const previous = Object.fromEntries(Object.keys(values).map(name => [name, process.env[name]]));
+  Object.assign(process.env, values);
+  try { return await task(); } finally {
+    for (const [name, value] of Object.entries(previous)) {
+      if (value === undefined) delete process.env[name];
+      else process.env[name] = value;
+    }
+  }
+}
+
+test('credentials never follow a target-origin redirect to another origin, for documents and images', async () => {
+  const authorization = `Basic ${Buffer.from('fixture-user:fixture-pass').toString('base64')}`;
+  const foreignRequests = [];
+  const foreign = http.createServer((request, response) => {
+    foreignRequests.push({ url: request.url, authorization: request.headers.authorization });
+    if (request.url === '/style.css') { response.writeHead(200, { 'content-type': 'text/css' }); response.end('body { margin: 0 }'); return; }
+    if (request.url === '/pixel.svg') { response.writeHead(200, { 'content-type': 'image/svg+xml' }); response.end(svg); return; }
+    response.writeHead(200, { 'content-type': 'text/html' });
+    response.end(html('<h1>Landing page on another origin</h1>'));
+  });
+  await new Promise(resolve => foreign.listen(0, '127.0.0.1', resolve));
+  const foreignOrigin = `http://127.0.0.1:${foreign.address().port}`;
+  const targetRequests = [];
+  handle = (request, response) => {
+    if (!['/doc-redirect', '/image-page', '/img-redirect'].includes(request.url)) return false;
+    targetRequests.push({ url: request.url, authorization: request.headers.authorization, cookie: request.headers.cookie || '', bypass: request.headers['mass-bypass-rate-limit'] });
+    if (request.headers.authorization !== authorization) { response.writeHead(503); response.end(); return true; }
+    if (request.url === '/doc-redirect') { response.writeHead(302, { location: `${foreignOrigin}/landing` }); response.end(); return true; }
+    if (request.url === '/img-redirect') { response.writeHead(302, { location: `${foreignOrigin}/pixel.svg` }); response.end(); return true; }
+    response.writeHead(200, { 'content-type': 'text/html', 'set-cookie': 'fixture-session=1; Path=/; HttpOnly' });
+    response.end(html('<img id="redirected" width="80" height="20" src="/img-redirect">'));
+    return true;
+  };
+  const previousBypass = process.env.MASS_BYPASS_RATE_LIMIT;
+  process.env.MASS_BYPASS_RATE_LIMIT = 'fixture-bypass';
+  try {
+    await withCredentials({ LOWER_ENVIR_AUTH_USER: 'fixture-user', LOWER_ENVIR_AUTH_PASS: 'fixture-pass' }, async () => {
+      const documentScenario = { label: 'cross-origin-document-redirect', url: `${origin}/doc-redirect`, httpAuth: true, captureTimeout: 5000 };
+      await capture(documentScenario, async page => {
+        await ready(page, documentScenario, viewport);
+        assert.equal(await page.locator('h1').textContent(), 'Landing page on another origin');
+        assert.equal(page.url(), `${foreignOrigin}/landing`);
+      });
+      assert.equal(report(documentScenario.label).outcome, 'ready');
+      const imageScenario = { label: 'cross-origin-image-redirect', url: `${origin}/image-page`, httpAuth: true, captureTimeout: 5000 };
+      await capture(imageScenario, async page => {
+        await ready(page, imageScenario, viewport);
+        assert.equal(await page.locator('#redirected').evaluate(image => image.complete && image.naturalWidth > 0), true);
+      });
+      assert.equal(report(imageScenario.label).outcome, 'ready');
+    });
+    assert.ok(foreignRequests.some(request => request.url === '/landing'), 'The browser must follow the document redirect');
+    assert.ok(foreignRequests.some(request => request.url === '/pixel.svg'), 'The browser must follow the image redirect');
+    assert.deepEqual(foreignRequests.filter(request => request.authorization !== undefined), [], 'Credentials must never reach another origin');
+    // The target origin gets the credentials, the rate limit bypass header and
+    // the cookies set by the capture and by the site.
+    assert.ok(targetRequests.length >= 4);
+    assert.ok(targetRequests.every(request => request.authorization === authorization && request.bypass === 'fixture-bypass' && request.cookie.includes('im-bypass=true')));
+    assert.ok(targetRequests.some(request => request.url === '/img-redirect' && request.cookie.includes('fixture-session=1')), 'Cookies set by the site must be sent back');
+  } finally {
+    if (previousBypass === undefined) delete process.env.MASS_BYPASS_RATE_LIMIT;
+    else process.env.MASS_BYPASS_RATE_LIMIT = previousBypass;
+    await new Promise(resolve => foreign.close(resolve));
+  }
+});
+
+test('a redirect within the target origin is loaded again with credentials when the edge rejects the unauthenticated hop', async () => {
+  // stage.mass.gov answers every unauthenticated request with 503, and
+  // Playwright does not route redirect hops, so the browser's hop fails.
+  const authorization = `Basic ${Buffer.from('fixture-user:fixture-pass').toString('base64')}`;
+  const requests = [];
+  handle = (request, response) => {
+    if (!['/old-alias', '/new-alias'].includes(request.url)) return false;
+    requests.push({ url: request.url, authenticated: request.headers.authorization === authorization });
+    if (request.headers.authorization !== authorization) { response.writeHead(503); response.end(); return true; }
+    if (request.url === '/old-alias') { response.writeHead(301, { location: '/new-alias' }); response.end(); return true; }
+    response.writeHead(200, { 'content-type': 'text/html' });
+    response.end(html('<h1>Final alias</h1>'));
+    return true;
+  };
+  const scenario = { label: 'same-origin-redirect-503', url: `${origin}/old-alias`, httpAuth: true, captureTimeout: 5000 };
+  await withCredentials({ LOWER_ENVIR_AUTH_USER: 'fixture-user', LOWER_ENVIR_AUTH_PASS: 'fixture-pass' }, () => capture(scenario, async page => {
+    await ready(page, scenario, viewport);
+    assert.equal(await page.locator('h1').textContent(), 'Final alias');
+    assert.equal(page.url(), `${origin}/new-alias`);
+  }));
+  const result = report(scenario.label);
+  assert.equal(result.outcome, 'ready');
+  assert.equal(result.navigation.status, 200);
+  assert.deepEqual(result.credentialRedirects, [{ type: 'document', from: `${origin}/old-alias`, to: `${origin}/new-alias` }]);
+  assert.ok(requests.some(request => request.url === '/new-alias' && !request.authenticated), 'The hop itself goes without credentials');
+  assert.ok(requests.some(request => request.url === '/new-alias' && request.authenticated), 'The reload carries them');
 });
 
 test('browser navigation is checked independently of warmup and can recover from a transient 500', async () => {
