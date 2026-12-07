@@ -280,9 +280,9 @@ jobs:
       # Lint Twig
       - run: vendor/bin/twig-cs-fixer --level=notice lint docroot/themes/custom docroot/modules/custom --no-interaction
 
-  # Unit tests for the Backstop capture scripts in backstop/scripts. They run
-  # Chromium against a local server only and need docroot/core and the Node
-  # packages from the build workspace.
+  # Chromium readiness tests for the Backstop capture scripts in
+  # backstop/scripts. They run Chromium against local servers only and need
+  # docroot/core and the Node packages from the build workspace.
   test_backstop_scripts:
     working_directory: /tmp/code
     docker:

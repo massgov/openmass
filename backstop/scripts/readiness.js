@@ -13,8 +13,10 @@ const timeoutError = message => Object.assign(new Error(message), { name: 'Timeo
 // third-party embed into a placeholder; any other error fails the capture.
 const embedError = message => Object.assign(new Error(message), { embed: true });
 const embedCaused = error => error?.embed === true || error?.name === 'TimeoutError';
-// Only timeouts and network errors are retried. Deterministic failures (a
-// stylesheet error, an unexpected status after navigation retries) are not.
+// Only timeouts and network errors are retried, including a stylesheet that
+// failed with a network error. Deterministic failures (a stylesheet with an
+// HTTP error or the wrong content type, an unexpected status after the
+// navigation retries) are not.
 const retryable = error => error?.name === 'TimeoutError' || /net::ERR_/.test(error?.message || '');
 // Content links to production by absolute URL, so on stage, Tugboat or a
 // feature environment the same image or frame can come from www.mass.gov.
@@ -553,10 +555,10 @@ async function parentIgnoresResize(page, signal) {
   return false;
 }
 
-// Content iframes from other hosts are third-party embeds: when one fails or
-// does not render within embedTimeout, it is covered with a placeholder and
-// listed in diagnostics. A frame served by the site under test still fails the
-// capture, as does any failure that is not caused by the embed.
+// Third-party content iframes are embeds: when one fails or does not render
+// before the embed deadline, it is covered with a placeholder and listed in
+// diagnostics. A first-party frame still fails the capture, as does any
+// failure that is not caused by the embed.
 async function contentIframeSnapshots(page, scenario = {}, attempt = createAttempt(scenario)) {
   let count = 0;
   const capture = captures.get(page);
@@ -708,7 +710,7 @@ function snapshot({ tableOfContentsOnly = false, thirdPartyImageTimeout = 10000,
   const now = performance.now();
   // Images not served by the site under test or production (see
   // productionHosts). A stalled request to another host must not hold the
-  // capture until the shared deadline.
+  // capture until the capture deadline.
   const thirdParty = source => {
     try {
       const url = new URL(source, document.baseURI);

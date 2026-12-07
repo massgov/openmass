@@ -642,8 +642,8 @@ test('a failed reload for the retry is logged and the first failure is reported'
     return true;
   };
   let documents = 0;
-  const scenario = { label: 'failed-retry-reload', url: `${origin}/page`, captureTimeout: 1500 };
-  const lines = await warnings(() => capture(scenario, page => assert.rejects(ready(page, scenario, viewport), /\[Readiness: CSV tables\] Capture readiness exceeded 1500ms/),
+  const scenario = { label: 'failed-retry-reload', url: `${origin}/page`, captureTimeout: 3000 };
+  const lines = await warnings(() => capture(scenario, page => assert.rejects(ready(page, scenario, viewport), /\[Readiness: CSV tables\] Capture readiness exceeded 3000ms/),
     viewport, page => page.route(`${origin}/page`, route => ++documents > 1 ? route.abort('failed') : route.fallback())));
   assert.ok(lines.some(line => /failed-retry-reload: the reload for the retry failed \(.*net::ERR_FAILED.*\); reporting the first failure/.test(line)), lines.join('\n'));
   assert.equal(report(scenario.label).outcome, 'readiness-failure');
@@ -705,9 +705,9 @@ test('a confirmed broken image does not allow a pending image to bypass the read
     if (request.url === '/pending.svg') { pendingResponse = response; return true; }
     return false;
   };
-  const scenario = { label: 'pending-with-broken-image', url: `${origin}/page`, captureTimeout: 1500 };
+  const scenario = { label: 'pending-with-broken-image', url: `${origin}/page`, captureTimeout: 2500, captureRetries: 0 };
   try {
-    await capture(scenario, page => assert.rejects(ready(page, scenario, viewport), /Capture readiness exceeded 1500ms/));
+    await capture(scenario, page => assert.rejects(ready(page, scenario, viewport), /Readiness: images, fonts, Tableau and layout\] Capture readiness exceeded 2500ms/));
   } finally { pendingResponse?.end(); }
   const result = report(scenario.label);
   assert.equal(result.outcome, 'readiness-failure');
@@ -1527,7 +1527,7 @@ test('embed timeouts identify the specific readiness check, and a stuck Caspio w
     return true;
   };
   content = '<div class="csv-table">Loading CSV</div>';
-  const scenario = { label: 'pending-embed', url: `${origin}/page`, captureTimeout: 700 };
+  const scenario = { label: 'pending-embed', url: `${origin}/page`, captureTimeout: 2500, captureRetries: 0 };
   await capture(scenario, page => assert.rejects(ready(page, scenario, viewport), /Readiness: CSV tables/));
   assert.equal(report(scenario.label).stage, 'CSV tables');
   // Caspio is a third-party service: the capture continues at embedTimeout.
@@ -1697,7 +1697,7 @@ test('a TOC that never initializes fails at its named step with pending links in
     response.end(html(`<main><section class="ma__sticky-toc" data-parent="main" data-sections="h2" style="display:none"><div class="ma__sticky-toc__column"><ul></ul></div></section><h2 id="one">One</h2><h2 id="two">Two</h2><h2 id="three">Three</h2></main>`));
     return true;
   };
-  const scenario = { label: 'pending-toc', url: `${origin}/page`, captureTimeout: 800 };
+  const scenario = { label: 'pending-toc', url: `${origin}/page`, captureTimeout: 2500, captureRetries: 0 };
   await capture(scenario, page => assert.rejects(ready(page, scenario, viewport), /Readiness: table of contents/));
   const diagnostic = report(scenario.label);
   assert.equal(diagnostic.stage, 'table of contents');
@@ -1777,7 +1777,7 @@ test('a stalled third-party image is recorded and captured at its deadline inste
     assert.equal(await page.locator('#local').evaluate(image => image.complete && image.naturalWidth > 0), true);
     assert.equal(await page.locator('#remote').evaluate(image => image.complete), false);
   }, viewport, page => page.route('https://images.example.test/**', () => {}));
-  assert.ok(Date.now() - started < 6000, 'The stalled image must not hold the capture until the shared deadline');
+  assert.ok(Date.now() - started < 6000, 'The stalled image must not hold the capture until the capture deadline');
   const result = report(scenario.label);
   assert.equal(result.outcome, 'ready');
   assert.deepEqual(result.imageErrors.map(image => [image.element, image.thirdParty, /deadline/.test(image.error)]), [['remote', true, true], ['remote-background', true, true]]);

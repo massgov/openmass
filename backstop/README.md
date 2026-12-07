@@ -146,19 +146,24 @@ origin, because some environments (stage) answer unauthenticated requests with
 
 Reference and test captures use the same readiness checks. Each page must return
 its configured `expectedStatus` (200 by default; the intentional 404 scenario
-sets 404). Warmup and actual browser navigation retry transient failures up to
-three times. Unexpected document 4xx responses and persistent document server
-errors fail capture.
+sets 404). Warmup and actual browser navigation make up to three attempts when
+the response is a transient failure (408, 429 or 5xx). Unexpected document 4xx
+responses and persistent document server errors fail capture.
 
-`ready.js` has a shared 90-second deadline (`captureTimeout`, in milliseconds,
-can be overridden per scenario). Within that deadline it checks active linked
-stylesheets, visits each viewport to trigger lazy content, returns to the top,
-and waits for image decoding, fonts, Tableau readiness, and one second of stable
-image geometry and page height. A capture that times out or hits a network error
+`ready.js` has a 90-second deadline per attempt (`captureTimeout`, in
+milliseconds, can be overridden per scenario). Within that deadline it checks
+active linked stylesheets, visits each viewport to trigger lazy content, returns
+to the top, and waits for image decoding, fonts, Tableau readiness, and one
+second of stable image geometry and page height. A capture that times out or
+hits a network error (including a stylesheet that fails with a network error)
 gets one more attempt on a reloaded page (`captureRetries`, default 1), listed
-under `retries` in diagnostics. Deterministic failures, such as a failed
-stylesheet or an unexpected document status after the navigation retries, fail
-at once and are not retried. CSS background images and pseudo-elements are
+under `retries` in diagnostics, so with the retry one capture can take about
+twice `captureTimeout`. Deterministic failures, such as a stylesheet with an
+HTTP error or the wrong content type, or an unexpected document status after
+the navigation retries, fail at once and are not retried. Each attempt starts
+fresh: an abandoned attempt stops before it changes the reloaded page, and
+diagnostics such as `embedFailures` describe the last attempt only.
+CSS background images and pseudo-elements are
 included. Image crop styles are preserved. Downloaded documents are excluded
 from visual scenarios because Chromium's PDF viewer is not reliable here.
 Confirmed image load or decode failures count as settled images and retain the
@@ -166,12 +171,18 @@ browser's broken-image appearance in the full-page comparison. Other images
 must still finish loading and decoding, and layout must stabilize. Broken
 images alone do not fail a comparison, including when both environments have
 the same broken image; only their visual differences affect the comparison.
-Images from other hosts than the site under test (`thirdPartyImageTimeout`,
-10 seconds by default) are captured as they are once their deadline passes and
-are listed in `imageErrors`, so one stalled third-party request cannot hold
-the capture until the shared deadline. Images served by the site itself have
-no separate deadline: a first-party image that never loads still fails the
-capture.
+Third-party images (`thirdPartyImageTimeout`, 10 seconds by default) are
+captured as they are once their deadline passes and are listed in
+`imageErrors`, so one stalled third-party request cannot hold the capture until
+the capture deadline. First-party images have no separate deadline: one that
+never loads still fails the capture.
+
+First-party means the host under test, `www.mass.gov` and `mass.gov`. Content
+links to production by absolute URL, so on stage, Tugboat or a feature
+environment the same image or frame can load from `www.mass.gov`; counting
+those hosts as first-party makes it strict on every target, not only on prod.
+`forms.mass.gov` and every other host are third-party. The rule applies to
+images (also inside captured frames), iFrame Resizer and content iframes.
 
 CSS animations and transitions are switched off before lazy loading and
 measuring. A zero `transition-duration` does not stop a transition that is
@@ -212,8 +223,9 @@ The expected rich-text card structure is validated before normalization. Editors
 can change these cards at any time, so an unexpected structure (a missing image,
 linked heading or summary, or a responsive image) does not fail the capture:
 every card is replaced by the same fixed block and diagnostics record
-`homepageNews: { state: "masked", reason }`. A missing section is recorded as
-`skipped`. Both also print a warning. Other homepage rich text and all
+`homepageNews: { state: "masked", reason }`. A missing section, or a section
+without any cards, is recorded as `skipped`. Both also print a warning. Other
+homepage rich text and all
 non-homepage content are left intact. Refresh homepage references when adopting
 this change from the gray boxes.
 
@@ -222,7 +234,7 @@ expected heading link and jump target. Collapsed mobile links are checked too.
 Pages below the component's minimum section count must finish initialization
 and hide the TOC. TOC links and geometry are included in the final stability
 check and diagnostics; an unfinished TOC fails at the `table of contents` step
-within the shared deadline.
+within the capture deadline.
 
 Horizontal sticky navigation stays in normal flow below its banner during
 capture, including after lazy-loading scrolls. Its geometry is included in the
@@ -236,11 +248,22 @@ missing spinner is never used as proof that a visualization is ready.
 Tableau is a third-party embed. A visualization that reports a load error, or
 that is still loading when no visualization has changed state for
 `tableauTimeout` (30 seconds by default), is covered with a fixed placeholder of
-the same size and listed in `embedFailures` instead of failing the capture. The
-timer measures progress, so a page that loads its charts one after another is
-not cut short. A failure message rendered by the site itself
-(`.ma_tableau_error`, for example when the token endpoint fails) stays visible
-and is compared as page content.
+the same size and listed in `embedFailures` (reason `error` or `timeout`)
+instead of failing the capture. The timer measures progress, so a page that
+loads its charts one after another is not cut short; it also stops where the
+embed waits stop (see below), so it cannot use up the capture deadline. A
+failure message rendered by the site itself (`.ma_tableau_error`, for example
+when the token endpoint fails) stays visible and is compared as page content;
+it is also listed in `embedFailures` with the reason `site-error`.
+
+Starting a visualization is our own code (`tableau_token_handler.js` for
+connected apps, `tableau_settings.js` for the v2 API). When the Tableau
+deadline passes and a visualization was never started (no `<tableau-viz>`, no
+iframe and no v2 `Viz`) although the Tableau API from public.tableau.com is
+available, the capture fails with a message that names our loader. If the API
+itself did not load, the visualization is covered with the reason
+`api-unavailable`. One that waits in the connected-apps queue behind a started
+visualization that is stuck is covered as a `timeout`.
 
 After Tableau becomes interactive, Backstop captures each visible visualization
 iframe while it is in view and overlays that bitmap for the final full-page
@@ -256,22 +279,43 @@ HTTP 404 error pages are captured. Backstop waits for their document, images,
 fonts, and visible busy indicators, then preserves the rendered frame using
 the same capture method. A 404 page appears as received inside the full-page
 screenshot, with its HTTP status and `error-page` state retained in diagnostics.
-Frames from other hosts are third-party embeds: another HTTP error, a network
-failure, an empty frame, or a frame that does not render within `embedTimeout`
-(30 seconds by default) is covered with a fixed placeholder and listed in
-`embedFailures`, and the comparison continues. A frame served by the site under
-test still fails the capture in those cases. Intentionally blocked embeds remain
-excluded. The iFrame Resizer wait gives up on third-party frames after
-`embedTimeout` as well; a first-party frame keeps the capture waiting. Caspio
-widgets, which render into the page itself, are captured as they are after
-`embedTimeout` and listed in `embedFailures`.
+Third-party frames are embeds: another HTTP error, a network failure, an empty
+frame, or a frame that does not render before the embed deadline is covered
+with a fixed placeholder and listed in `embedFailures`, and the comparison
+continues. A first-party frame still fails the capture in those cases, and so
+does any other error, which is not caused by the embed. Intentionally blocked
+embeds remain excluded.
+
+All embed waits of an attempt share one embed deadline: `embedTimeout` (30
+seconds by default) from the first of them, and never later than
+`captureTimeout` minus a quarter of it (at most 10 seconds), which is kept for
+the steps after the embeds. The waits are the Caspio widgets, iFrame Resizer,
+content iframes and Gravity Forms. So several stuck embeds cost one
+`embedTimeout` together instead of one each. After the deadline an embed is
+checked once without waiting: one that has rendered by then is still captured
+(it gets two seconds to settle), and one that already timed out in an earlier
+wait is covered without another wait. Caspio widgets, which render into the
+page itself, are captured as they are after the deadline and listed in
+`embedFailures`.
+
+iFrame Resizer: a first-party frame with `height="auto"` keeps the capture
+waiting until it is resized, and fails at the `iframe resizing` step
+otherwise. Third-party frames that are not resized by the embed deadline are
+listed in `embedFailures`, print a warning and are covered with a placeholder
+instead of being captured cropped. The parent script that resizes the frames
+is ours (`iframe_resizer_parent.js`). When no frame on the page was resized at
+all, readiness sends one resize message from a loaded frame, with the frame's
+current height so the layout does not change: if the parent script does not
+react, the capture fails as a first-party error. If no frame has loaded, there
+is nothing to check and the frames are treated as third-party failures, so a
+third-party outage cannot fail the capture.
 
 Gravity Forms embeds (`.js-gf-iframe`) must show initialized fields with no
 visible loading spinner, and the iframe must resize to fit the form before its
 bitmap is captured. Diagnostics include `formState`. Snapshot alignment is
 measured after bitmap decoding so embed-triggered scrolling cannot move the
-form over the page header. A third-party form that does not initialize within
-`embedTimeout` becomes a placeholder.
+form over the page header. A third-party form that does not initialize before
+the embed deadline becomes a placeholder.
 
 Vimeo and YouTube iframe areas receive the same fixed Video placeholder in
 reference and test captures, preserving the original dimensions. Before masking
@@ -288,7 +332,9 @@ references with this behavior before comparing.
 CircleCI runs a representative page and stylesheet preflight before reference
 and test jobs, requiring two consecutive successful checks out of six attempts.
 Each stylesheet check is limited to 10 seconds, so a hanging stylesheet uses up
-one attempt instead of the whole preflight. Run it locally with:
+one attempt instead of the whole preflight. A failed attempt logs which check
+failed (document or stylesheets) and why, such as the HTTP status or the
+timeout, with URLs and tokens redacted. Run it locally with:
 
 ```bash
 ddev exec node backstop/scripts/preflight.js --target=local
@@ -296,13 +342,19 @@ ddev exec node backstop/scripts/preflight.js --target=local
 
 Each capture writes a JSON file under `backstop/diagnostics/` with document
 status, failed requests, image URLs and dimensions, background crop styles,
-and Tableau states. The `imageErrors` list records confirmed image failures,
-including the affected element, URL, and HTTP status when available; these are
-informational and do not cause engine errors. `embedFailures` lists third-party
-embeds that were captured as placeholders, with the reason, and `retries` lists
-attempts that were repeated after a timeout. Readiness failures also save a
-diagnostic screenshot and appear as engine errors in Backstop rather than
-ordinary visual differences.
+and Tableau states. The `imageErrors` list records confirmed image failures and
+third-party images that did not finish, including the affected element, URL,
+HTTP status when available, and `frame` for images inside a captured iframe;
+these are informational and do not cause engine errors. `embedFailures` lists
+third-party embeds captured as placeholders (iframes, Tableau, frames iFrame
+Resizer did not resize) or as they are (Caspio widgets, Tableau `site-error`),
+with the reason. `retries` lists attempts that were repeated after a timeout or
+a network error, and `credentialRedirects` lists redirects followed without
+credentials. Each kind of soft outcome (embeds, images, masked or skipped
+homepage news, credential redirects) also prints one warning line per capture
+in the log; retries are announced when they happen. Readiness failures also
+save a diagnostic screenshot and appear as engine errors in Backstop rather
+than ordinary visual differences.
 Intentionally blocked third-party requests are excluded from failed-request
 logs. Credentials and sensitive URL query parameters are redacted. CircleCI
 stores diagnostics as artifacts, including when readiness fails.
@@ -313,10 +365,12 @@ Run the controlled Chromium checks with:
 ddev exec node --test backstop/scripts/readiness.test.js
 ```
 
-They need `docroot/core` (run `composer install` first) and run on every pull
-request in the CircleCI `test_backstop_scripts` job.
+They need `docroot/core` (run `composer install` first) and run in the CircleCI
+`test_backstop_scripts` job on every pull request and branch build, except on
+`release/`, `hotfix/`, `mayflower/` and `mayflower-dev-` branches and `master`.
 
 These cover delayed and lazy images, responsive image changes, stable repeated
-captures at desktop/mobile sizes, failed CSS/images, HTTP status handling, and
-both Tableau API generations. After changing capture behavior, review and
+captures at desktop/mobile sizes, failed CSS/images, HTTP status handling,
+credentials and redirects, retries and abandoned attempts, embed deadlines and
+placeholders, and both Tableau API generations. After changing capture behavior, review and
 regenerate reference images before using them for a release comparison.
