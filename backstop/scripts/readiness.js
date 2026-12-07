@@ -24,21 +24,44 @@ const retryable = error => error?.name === 'TimeoutError' || /net::ERR_/.test(er
 // which never resolve into the reloaded document. So an abandoned attempt
 // cannot touch the retried page or the next attempt's diagnostics.
 function createAttempt(scenario = {}) {
+  const captureTimeout = scenario.captureTimeout ?? 90000;
   return {
     signal: { aborted: false },
     embedTimeout: scenario.embedTimeout ?? 30000,
+    // Waits for third-party content end here at the latest, which leaves the
+    // rest of the capture deadline for the steps after the embeds.
+    embedLimit: Date.now() + captureTimeout - Math.min(10000, captureTimeout / 4),
+    embedDeadline: undefined,
     embedFailures: []
   };
+}
+
+// All embed waits of an attempt (Caspio, iFrame Resizer, content iframes and
+// Gravity Forms) share one deadline: embedTimeout from the first of them, but
+// no later than embedLimit. Stuck embeds therefore cannot add up past the
+// capture deadline, and an embed that already timed out is not waited for
+// again.
+function embedDeadline(attempt) {
+  attempt.embedDeadline ??= Math.min(Date.now() + attempt.embedTimeout, attempt.embedLimit);
+  return attempt.embedDeadline;
 }
 
 function check(signal) {
   if (signal?.aborted) throw Object.assign(new Error('Readiness attempt was cancelled for a retry'), { name: 'CancelledError' });
 }
 
-function remaining(deadline) {
-  if (deadline === undefined) return {};
-  if (Date.now() >= deadline) throw timeoutError('Embedded content did not render before its deadline');
-  return { timeout: deadline - Date.now() };
+// Waits for a browser condition in a page or frame. Without a deadline it
+// waits up to the capture deadline (the page's default timeout). After the
+// deadline the condition is checked once, without waiting, so content that is
+// already there is still captured.
+async function waitUntil(target, condition, deadline, message) {
+  if (deadline === undefined) {
+    await target.waitForFunction(condition);
+  } else if (deadline > Date.now()) {
+    await target.waitForFunction(condition, undefined, { timeout: deadline - Date.now() });
+  } else if (!await target.evaluate(condition).catch(() => false)) {
+    throw timeoutError(message);
+  }
 }
 
 // Serializable browser function: covers an element with a neutral box of the
@@ -135,17 +158,17 @@ function note(page, key, value) {
 }
 
 // Waits for a third-party widget that renders into the page itself. When it
-// does not finish within embedTimeout, the capture continues with the widget
-// as it is and the failure is listed in embedFailures.
+// does not finish before the embed deadline, the capture continues with the
+// widget as it is and the failure is listed in embedFailures.
 async function thirdPartyWidget(page, scenario, type, condition, attempt = createAttempt(scenario)) {
-  const timeout = attempt.embedTimeout;
   try {
-    await page.waitForFunction(condition, undefined, { timeout });
+    await waitUntil(page, condition, embedDeadline(attempt), `${type} did not finish before the embed deadline`);
   } catch (error) {
     check(attempt.signal);
     if (error.name !== 'TimeoutError') throw error;
-    attempt.embedFailures.push({ type, reason: `Did not finish within ${timeout}ms` });
-    console.warn(`[Embed] ${captures.get(page)?.scenario}: ${type} did not finish within ${timeout}ms; captured as it is`);
+    const reason = `Did not finish before the embed deadline (embedTimeout ${attempt.embedTimeout}ms)`;
+    attempt.embedFailures.push({ type, reason });
+    console.warn(`[Embed] ${captures.get(page)?.scenario}: ${type}: ${reason}; captured as it is`);
   }
 }
 
@@ -355,7 +378,7 @@ async function gravityForm(iframe, frame, deadline, attempt) {
   const { signal } = attempt;
   check(signal);
   await iframe.evaluate(element => { element.dataset.backstopFormState = 'loading'; });
-  await frame.waitForFunction(() => {
+  await waitUntil(frame, () => {
     const visible = element => element && element.getClientRects().length &&
       getComputedStyle(element).visibility !== 'hidden' && getComputedStyle(element).opacity !== '0';
     const wrapper = document.querySelector('.gform_wrapper');
@@ -363,14 +386,14 @@ async function gravityForm(iframe, frame, deadline, attempt) {
     return visible(wrapper) && visible(form) &&
       [...form.querySelectorAll('input:not([type="hidden"]), select, textarea, button')].some(visible) &&
       ![...document.querySelectorAll('.gform_ajax_spinner, .gform-loader, .gform-theme-spinner, [data-js="gform-loader"]')].some(visible);
-  }, undefined, remaining(deadline));
+  }, deadline, 'Gravity form did not initialize before the embed deadline');
   // Gravity may reveal the form before iFrame Resizer's next height message.
   // Do not freeze a small loading frame and clip the initialized form below it.
   while (true) {
     check(signal);
-    remaining(deadline);
     const contentHeight = await frame.evaluate(() => Math.max(document.body.scrollHeight, document.documentElement.scrollHeight));
     if (await iframe.evaluate(element => element.clientHeight) >= contentHeight - 2) break;
+    if (deadline !== undefined && Date.now() >= deadline) throw timeoutError('Gravity form frame did not resize to the form before the embed deadline');
     await frame.waitForTimeout(100);
   }
   check(signal);
@@ -378,8 +401,10 @@ async function gravityForm(iframe, frame, deadline, attempt) {
 }
 
 async function frameSnapshot(iframe, frame, containerSelector, marker, deadline, attempt) {
-  // External frames aren't part of our monitored document/CSS responses.
-  await assets(frame, { skipStylesheets: true }, { stableFor: 500, deadline, attempt });
+  // External frames aren't part of our monitored document/CSS responses. A
+  // frame that has rendered gets two more seconds after the embed deadline to
+  // settle: that is capture work, not waiting for the embed.
+  await assets(frame, { skipStylesheets: true }, { stableFor: 500, deadline: deadline === undefined ? undefined : Math.max(deadline, Date.now() + 2000), attempt });
   check(attempt.signal);
   await frame.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
   // Capture cross-origin content while visible: Chromium may omit it from
@@ -412,20 +437,73 @@ async function frameSnapshot(iframe, frame, containerSelector, marker, deadline,
   }, { source: `data:image/png;base64,${bitmap.toString('base64')}`, containerSelector, marker });
 }
 
-// Waits for iFrame Resizer to size each responsive frame. Third-party frames
-// that never resize are left to contentIframeSnapshots() after embedTimeout,
-// which captures or covers them; a first-party frame keeps the capture waiting.
+const resizeSelector = '.js-ma-responsive-iframe iframe[height=auto]:not([data-backstop-video-state="placeholder"]):not([data-backstop-embed-timeout])';
+
+// Waits for iFrame Resizer to size each responsive frame with height=auto. A
+// first-party frame keeps the capture waiting. Third-party frames get the
+// shared embed deadline; then they are listed in embedFailures and marked, so
+// contentIframeSnapshots() covers them without waiting again.
 async function iframeResizing(page, scenario = {}, attempt = createAttempt(scenario)) {
   const { signal } = attempt;
-  const deadline = Date.now() + attempt.embedTimeout;
+  let deadline;
   while (true) {
     check(signal);
-    const pending = await page.evaluate(() => [...document.querySelectorAll('.js-ma-responsive-iframe iframe[height=auto]')]
-      .filter(iframe => iframe.dataset.backstopVideoState !== 'placeholder')
-      .map(iframe => /^https?:/.test(iframe.src) && new URL(iframe.src).hostname !== location.hostname));
-    if (!pending.length || (Date.now() >= deadline && pending.every(external => external))) return;
+    const pending = await page.$$eval(resizeSelector, frames => frames.map(iframe => /^https?:/.test(iframe.src) && new URL(iframe.src).hostname !== location.hostname));
+    if (!pending.length) return;
+    deadline ??= embedDeadline(attempt);
+    if (Date.now() >= deadline && pending.every(external => external)) break;
     await page.waitForTimeout(100);
   }
+  // The parent script is ours (iframe_resizer_parent.js); the framed pages
+  // are not. When no frame on the page was resized, make sure the parent
+  // script still handles a resize message before blaming the frames.
+  if (!await page.$('.js-ma-responsive-iframe iframe[data-resized]') && await parentIgnoresResize(page, signal)) {
+    throw new Error('iFrame Resizer did not resize any frame, and its parent script did not handle a resize message (iframe_resizer_parent.js)');
+  }
+  check(signal);
+  const reason = `Not resized by iFrame Resizer before the embed deadline (embedTimeout ${attempt.embedTimeout}ms)`;
+  const sources = await page.$$eval(resizeSelector, (frames, reason) => frames.map(iframe => {
+    iframe.dataset.backstopEmbedTimeout = reason;
+    return iframe.src;
+  }), reason);
+  for (const source of sources) {
+    attempt.embedFailures.push({ type: 'iframe', source: safeUrl(source), reason });
+    console.warn(`[Embed] ${captures.get(page)?.scenario}: ${safeUrl(source)} (${reason})`);
+  }
+}
+
+// Sends a resize message from a pending frame, as iFrame Resizer's script in
+// the framed page would, with the frame's current height so that the layout
+// does not change, and undoes the resize. Returns true when the parent script
+// did not react. When no frame has loaded a document that can send the
+// message, there is nothing to conclude and it returns false.
+async function parentIgnoresResize(page, signal) {
+  const capture = captures.get(page);
+  for (const iframe of await page.$$(resizeSelector)) {
+    check(signal);
+    const frame = await iframe.contentFrame();
+    // Playwright waits for the document of a frame that is still navigating.
+    if (!frame || !capture?.frameResponses.get(frame)?.status) continue;
+    const height = await iframe.evaluate(element => element.clientHeight);
+    const sent = await Promise.race([
+      frame.evaluate(height => { parent.postMessage({ height }, '*'); return true; }, height).catch(() => false),
+      pause(1000).then(() => false)
+    ]);
+    if (!sent) continue;
+    for (const stop = Date.now() + 1000; Date.now() < stop;) {
+      check(signal);
+      if (await iframe.evaluate(element => element.hasAttribute('data-resized'))) {
+        await iframe.evaluate(element => {
+          element.setAttribute('height', 'auto');
+          element.removeAttribute('data-resized');
+        });
+        return false;
+      }
+      await pause(50);
+    }
+    return true;
+  }
+  return false;
 }
 
 // Content iframes from other hosts are third-party embeds: when one fails or
@@ -441,22 +519,23 @@ async function contentIframeSnapshots(page, scenario = {}, attempt = createAttem
     check(signal);
     if (!await iframe.isVisible() || await iframe.evaluate(element => element.matches('iframe[src*="vimeo.com/"], iframe[src*="youtube.com/"], iframe[src*="youtube-nocookie.com/"]') || !!element.closest('.ma_tableau_container'))) continue;
     count++;
-    const source = await iframe.evaluate(element => element.src);
+    const { source, timedOut } = await iframe.evaluate(element => ({ source: element.src, timedOut: element.dataset.backstopEmbedTimeout }));
     check(signal);
     if (capture.blocked.has(source)) {
       await iframe.evaluate(element => { element.dataset.backstopIframeState = 'blocked'; });
       continue;
     }
     const external = /^https?:/.test(source) && new URL(source).hostname !== host;
-    const deadline = external ? Date.now() + attempt.embedTimeout : undefined;
     await iframe.evaluate(element => { element.dataset.backstopIframeState = 'loading'; });
     try {
+      // An embed that timed out in an earlier wait is not waited for again.
+      if (timedOut) throw embedError(timedOut);
+      const deadline = external ? embedDeadline(attempt) : undefined;
       await iframe.scrollIntoViewIfNeeded();
       const frame = await iframe.contentFrame();
       if (!frame) throw embedError('Frame was not attached');
       while (true) {
         check(signal);
-        remaining(deadline);
         const response = capture.frameResponses.get(frame);
         if (response?.status) await iframe.evaluate((element, status) => { element.dataset.backstopIframeStatus = status; }, String(response.status));
         if (response?.error) throw embedError(`Navigation failed (${response.error})`);
@@ -465,14 +544,15 @@ async function contentIframeSnapshots(page, scenario = {}, attempt = createAttem
         // a placeholder below, a first-party frame fails the capture.
         if (response?.status >= 400 && response.status !== 404) throw embedError(`HTTP ${response.status}`);
         if ((response?.status >= 200 && (response.status < 300 || response.status === 404) && frame.url() !== 'about:blank') || await iframe.getAttribute('srcdoc') !== null) break;
+        if (deadline !== undefined && Date.now() >= deadline) throw timeoutError('Embedded content did not load before the embed deadline');
         await page.waitForTimeout(100);
       }
-      await frame.waitForFunction(() => {
+      await waitUntil(frame, () => {
         const visible = element => element.getClientRects().length && getComputedStyle(element).visibility !== 'hidden';
         return document.readyState === 'complete' && document.body &&
           ![...document.querySelectorAll('[aria-busy="true"], [role="progressbar"]')].some(visible) &&
           (document.body.innerText.trim().length > 0 || [...document.querySelectorAll('img[src], canvas, svg, video, input, button')].some(visible));
-      }, undefined, remaining(deadline));
+      }, deadline, 'Embedded content did not render before the embed deadline');
       if (await iframe.evaluate(element => element.matches('.js-gf-iframe') && element.dataset.backstopIframeStatus !== '404')) {
         await gravityForm(iframe, frame, deadline, attempt);
       }
@@ -493,8 +573,11 @@ async function contentIframeSnapshots(page, scenario = {}, attempt = createAttem
           element.dataset.backstopIframeState = 'unavailable';
           element.dataset.backstopIframeReason = reason;
         }, reason);
-        attempt.embedFailures.push({ type: 'iframe', source: safeUrl(source), reason });
-        console.warn(`[Embed] ${capture.scenario}: ${safeUrl(source)} (${reason}); captured as a placeholder`);
+        // A frame that timed out earlier was listed by that wait.
+        if (!timedOut) {
+          attempt.embedFailures.push({ type: 'iframe', source: safeUrl(source), reason });
+          console.warn(`[Embed] ${capture.scenario}: ${safeUrl(source)} (${reason}); captured as a placeholder`);
+        }
         continue;
       }
       await iframe.evaluate(element => { element.dataset.backstopIframeState = 'error'; }).catch(() => {});
@@ -660,7 +743,6 @@ async function assets(page, scenario, { stableFor = 1000, deadline, attempt } = 
   let tableauSince = Date.now();
   while (true) {
     check(signal);
-    remaining(deadline);
     await styles(page, scenario, { attempt });
     const state = await page.evaluate(snapshot, { thirdPartyImageTimeout: scenario.thirdPartyImageTimeout ?? 10000 });
     check(signal);
@@ -670,8 +752,9 @@ async function assets(page, scenario, { stableFor = 1000, deadline, attempt } = 
       tableauProgress = progress;
       tableauSince = Date.now();
     }
-    else if (state.tableaus.some(viz => viz.state === 'loading') && Date.now() - tableauSince >= tableauTimeout) {
-      // No visualization changed state for tableauTimeout: the rest are stuck.
+    else if (state.tableaus.some(viz => viz.state === 'loading') && (Date.now() - tableauSince >= tableauTimeout || Date.now() >= attempt?.embedLimit)) {
+      // No visualization changed state for tableauTimeout, or the capture
+      // deadline is near: the rest are stuck.
       await page.evaluate(() => document.querySelectorAll('.ma_tableau_container').forEach(container => {
         if (!container.dataset.backstopTableauState && !container.querySelector('.ma_tableau_error') && (container.dataset.tableauState || 'loading') === 'loading') {
           container.dataset.backstopTableauTimeout = 'true';
@@ -687,6 +770,7 @@ async function assets(page, scenario, { stableFor = 1000, deadline, attempt } = 
     if (!ready || signature !== lastSignature) stableSince = Date.now();
     lastSignature = signature;
     if (ready && Date.now() - stableSince >= stableFor) return state;
+    if (deadline !== undefined && Date.now() >= deadline) throw timeoutError('Embedded content did not settle before its deadline');
     await page.waitForTimeout(200);
   }
 }

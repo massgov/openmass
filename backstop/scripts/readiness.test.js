@@ -1412,7 +1412,89 @@ test('embed timeouts identify the specific readiness check, and a stuck Caspio w
   await capture(caspio, page => ready(page, caspio, viewport));
   const result = report(caspio.label);
   assert.equal(result.outcome, 'ready');
-  assert.deepEqual(result.embedFailures, [{ type: 'caspio', reason: 'Did not finish within 500ms' }]);
+  assert.deepEqual(result.embedFailures, [{ type: 'caspio', reason: 'Did not finish before the embed deadline (embedTimeout 500ms)' }]);
+});
+
+function serveResizer(request, response) {
+  if (request.url !== '/iframe-resizer.js') return false;
+  response.writeHead(200, { 'content-type': 'application/javascript' });
+  response.end(fs.readFileSync(path.join(__dirname, '../../docroot/themes/custom/mass_theme/overrides/js/iframe_resizer_parent.js'), 'utf8'));
+  return true;
+}
+
+test('stuck third-party embeds share one embed deadline and are captured as placeholders', async () => {
+  // Two resizable frames that never answer and a Caspio widget that never
+  // renders. Waited for one after another, each would take embedTimeout.
+  handle = (request, response) => {
+    if (serveResizer(request, response)) return true;
+    if (request.url !== '/page') return false;
+    response.writeHead(200, { 'content-type': 'text/html' });
+    response.end(html('<div class="ma__caspio">Loading form</div>' +
+      [1, 2].map(index => `<div class="ma__iframe__container js-ma-responsive-iframe"><iframe title="Stuck ${index}" width="300" height="auto" src="https://frames.example.test/stuck-${index}"></iframe></div>`).join('') +
+      '<script src="/iframe-resizer.js"></script>'));
+    return true;
+  };
+  const scenario = { label: 'stuck-embeds', url: `${origin}/page`, captureTimeout: 10000, embedTimeout: 3000, captureRetries: 0 };
+  let elapsed;
+  await capture(scenario, async page => {
+    const started = Date.now();
+    await ready(page, scenario, viewport);
+    elapsed = Date.now() - started;
+    assert.equal(await page.locator('[data-backstop-iframe-placeholder]').count(), 2);
+    assert.deepEqual(await page.locator('iframe').evaluateAll(frames => frames.map(frame => frame.getAttribute('height'))), ['auto', 'auto']);
+  }, viewport, page => page.route('https://frames.example.test/**', () => {}));
+  const result = report(scenario.label);
+  assert.equal(result.outcome, 'ready');
+  assert.deepEqual(result.retries, []);
+  assert.deepEqual(result.embedFailures.map(failure => [failure.type, failure.source || null, /embed deadline/.test(failure.reason)]), [
+    ['caspio', null, true],
+    ['iframe', 'https://frames.example.test/stuck-1', true],
+    ['iframe', 'https://frames.example.test/stuck-2', true]
+  ]);
+  assert.ok(elapsed < 8000, `The embed waits must share one deadline (took ${elapsed}ms)`);
+});
+
+test('a first-party frame that iFrame Resizer never resizes fails the capture, a third-party one gives up at the embed deadline', async () => {
+  handle = (request, response) => {
+    if (serveResizer(request, response)) return true;
+    if (request.url === '/own-frame') { response.writeHead(200, { 'content-type': 'text/html' }); response.end('<!doctype html><p>Own form</p>'); return true; }
+    if (!['/own', '/third-party'].includes(request.url)) return false;
+    const source = request.url === '/own' ? '/own-frame' : 'https://forms.example.test/form';
+    response.writeHead(200, { 'content-type': 'text/html' });
+    response.end(html(`<div class="ma__iframe__container js-ma-responsive-iframe"><iframe title="Form" width="300" height="auto" src="${source}"></iframe></div><script src="/iframe-resizer.js"></script>`));
+    return true;
+  };
+  const prepare = page => page.route('https://forms.example.test/**', route => route.fulfill({ contentType: 'text/html', body: '<!doctype html><div style="height:900px;background:green">Tall form that never reports its height</div>' }));
+  const own = { label: 'own-resizer', url: `${origin}/own`, captureTimeout: 2500, embedTimeout: 500, captureRetries: 0 };
+  await capture(own, page => assert.rejects(ready(page, own, viewport), /Readiness: iframe resizing\] Capture readiness exceeded/));
+  assert.equal(report(own.label).stage, 'iframe resizing');
+  const thirdParty = { label: 'third-party-resizer', url: `${origin}/third-party`, captureTimeout: 6000, embedTimeout: 1000, captureRetries: 0 };
+  await capture(thirdParty, async page => {
+    await ready(page, thirdParty, viewport);
+    assert.equal(await page.locator('[data-backstop-iframe-placeholder]').count(), 1);
+    assert.equal(await page.locator('iframe').getAttribute('height'), 'auto', 'The parent script check must not change the layout');
+  }, viewport, prepare);
+  const result = report(thirdParty.label);
+  assert.equal(result.outcome, 'ready');
+  assert.equal(result.state.iframes[0].state, 'unavailable');
+  assert.equal(result.embedFailures.length, 1);
+  assert.equal(result.embedFailures[0].source, 'https://forms.example.test/form');
+  assert.match(result.embedFailures[0].reason, /Not resized by iFrame Resizer before the embed deadline/);
+});
+
+test('frames that are never resized because the iFrame Resizer parent script is missing fail the capture', async () => {
+  handle = (request, response) => {
+    if (request.url !== '/page') return false;
+    response.writeHead(200, { 'content-type': 'text/html' });
+    response.end(html('<div class="ma__iframe__container js-ma-responsive-iframe"><iframe title="Form" width="300" height="auto" src="https://forms.example.test/form"></iframe></div>'));
+    return true;
+  };
+  const scenario = { label: 'missing-resizer', url: `${origin}/page`, captureTimeout: 6000, embedTimeout: 1000 };
+  await capture(scenario, page => assert.rejects(ready(page, scenario, viewport), /Readiness: iframe resizing\] iFrame Resizer did not resize any frame/),
+    viewport, page => page.route('https://forms.example.test/**', route => route.fulfill({ contentType: 'text/html', body: '<!doctype html><p>Form</p>' })));
+  const result = report(scenario.label);
+  assert.equal(result.outcome, 'readiness-failure');
+  assert.deepEqual(result.retries, [], 'A broken parent script is not retried');
 });
 
 test('TOC readiness waits for all generated links and targets on desktop and collapsed mobile, in reference and test captures', async () => {
