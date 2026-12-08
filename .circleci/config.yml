@@ -251,6 +251,8 @@ jobs:
       # - run: scripts/phpcs-new-files
       # Lint javascript
       - run: yarn run eslint --debug --ignore-path '.eslintignore' 'docroot/modules/custom/**/*.js' 'docroot/themes/custom/**/*.js' 2>&1
+      # Nightcrawler readiness and retry tests (local servers only, a few seconds).
+      - run: node --test .circleci/nightcrawler/wait_for_ready.test.js .circleci/nightcrawler/retry_driver.test.js
       # Check coding standards with php code sniffer. See phpcs.xml
       - run: vendor/bin/phpcs -v -n -s
       # Lint Twig
