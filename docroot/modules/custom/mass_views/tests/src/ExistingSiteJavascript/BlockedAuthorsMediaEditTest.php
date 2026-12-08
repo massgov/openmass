@@ -6,12 +6,12 @@ namespace Drupal\Tests\mass_views\ExistingSiteJavascript;
 
 use Drupal\file\Entity\File;
 use weitzman\DrupalTestTraits\Entity\MediaCreationTrait;
-use MassGov\Dtt\MassExistingSiteSelenium2DriverTestBase;
+use weitzman\DrupalTestTraits\ExistingSiteSelenium2DriverTestBase;
 
 /**
  * Verifies editors can set blocked/active users in media Authored by field.
  */
-class BlockedAuthorsMediaEditTest extends MassExistingSiteSelenium2DriverTestBase {
+class BlockedAuthorsMediaEditTest extends ExistingSiteSelenium2DriverTestBase {
 
   use MediaCreationTrait;
 
