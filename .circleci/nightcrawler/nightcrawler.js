@@ -1,9 +1,9 @@
 
 var Crawler = require('lastcall-nightcrawler');
-var RequestDriver = Crawler.drivers.request;
 const fetchAllUrlsFromDrush = require('./fetch_urls')
 const metrics = require('./metrics');
 const waitForReady = require('./wait_for_ready');
+const RetryDriver = require('./retry_driver');
 
 /**
  * There are two undocumented flags you can use with this
@@ -79,7 +79,7 @@ const requestOptions = {
   timeout: 15000,
   auth: auth,
 };
-var driver = new RequestDriver(requestOptions);
+var driver = new RetryDriver(requestOptions);
 var crawler = new Crawler('Mass.gov', driver);
 
 /**
@@ -110,6 +110,7 @@ crawler.on('analyze', function(report, analysis) {
 
   analysis.addMetric('time', metrics.responseTime(responses, 'Average TTFB', 1000));
   analysis.addMetric('500s', metrics.serverErrors(responses, '500 Requests', 0));
+  analysis.addMetric('retried', metrics.recovered(responses, 'Recovered after 502/503/504'));
   collectGroups(responses).forEach(function(group) {
     const groupResponses = responses.filter(getGroupFilter(group))
     analysis.addMetric(group+'.time', metrics.responseTime(groupResponses, 'Average TTFB: ' + group, group === 'node:curated_list' ? 3500 : 2000))
@@ -117,7 +118,14 @@ crawler.on('analyze', function(report, analysis) {
   })
   responses.forEach(function(response) {
     var level = response.statusCode > 499 ? 2 : 0;
-    analysis.addResult(response.url, level, response.backendTime, response.statusMessage);
+    var message = response.statusMessage;
+    // A page that answered after a 502/503/504 is listed as a warning: the
+    // server was briefly unavailable, but the page itself works.
+    if (level === 0 && response.retriedAfter && response.retriedAfter.length) {
+      level = 1;
+      message = 'Recovered after HTTP ' + response.retriedAfter.join(', ') + ': ' + response.statusMessage;
+    }
+    analysis.addResult(response.url, level, response.backendTime, message);
   });
 });
 
