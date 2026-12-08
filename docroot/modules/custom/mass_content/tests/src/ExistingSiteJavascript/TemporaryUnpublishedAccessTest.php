@@ -3,7 +3,7 @@
 namespace Drupal\Tests\mass_content\ExistingSiteJavascript;
 
 use Drupal\paragraphs\Entity\Paragraph;
-use MassGov\Dtt\MassExistingSiteSelenium2DriverTestBase;
+use weitzman\DrupalTestTraits\ExistingSiteSelenium2DriverTestBase;
 
 /**
  * Ensures access links for unpublished content are generated properly.
@@ -12,7 +12,7 @@ use MassGov\Dtt\MassExistingSiteSelenium2DriverTestBase;
  * `$form_state->getValue('field_primary_parent')` returns a non-empty
  * array even if it doesn't have a value.
  */
-class TemporaryUnpublishedAccessTest extends MassExistingSiteSelenium2DriverTestBase {
+class TemporaryUnpublishedAccessTest extends ExistingSiteSelenium2DriverTestBase {
 
   /**
    * To generate a unpublished access link.
