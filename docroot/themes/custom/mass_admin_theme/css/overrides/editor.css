@@ -45,10 +45,13 @@
   margin: 0;
 }
 
-html:has([data-fullscreen="fullscreenoverlay"]) div#block-mass-admin-theme-primary-tabs,
-html:has([data-fullscreen="fullscreenoverlay"]) div.filter-help,
-html:has([data-fullscreen="fullscreenoverlay"]) div.paragraph-type-top,
-html:has([data-fullscreen="fullscreenoverlay"]) div.ck-editor:not([data-fullscreen]),
-html:has([data-fullscreen="fullscreenoverlay"]) div.paragraphs-add-wrapper {
-  display: none;
+/*
+ * Core CKEditor 5 fullscreen moves the editor into a fixed wrapper on <body>
+ * at --ck-z-fullscreen (10000), above Claro dialogs (1260). Give dialogs the
+ * same level: one opened from the fullscreen editor comes later in the DOM, so
+ * it shows on top, and a dialog that holds the editor stays underneath.
+ */
+body.ck-fullscreen .ui-widget-overlay,
+body.ck-fullscreen .ui-dialog {
+  z-index: var(--ck-z-fullscreen, 10000);
 }

@@ -14,7 +14,7 @@ use Drupal\Core\Pager\PagerManagerInterface;
 use Drupal\Core\Session\AccountProxy;
 use Drupal\Core\Site\Settings;
 use Drupal\Core\StringTranslation\StringTranslationTrait;
-use GuzzleHttp\Exception\RequestException;
+use GuzzleHttp\Exception\TransferException;
 use Psr\Log\LoggerInterface;
 
 /**
@@ -234,7 +234,9 @@ class MassFeedbackLoopContentFetcher {
         ];
       }
     }
-    catch (RequestException $e) {
+    catch (TransferException $e) {
+      // TransferException also covers ConnectException (API host unreachable),
+      // which is not a RequestException in Guzzle 7.
       // @todo The API should not return an exception in the no results situation.
       // See: https://jira.mass.gov/browse/DP-11729.
       \Drupal::logger('mass_feedback_loop')->error('The Feedback API returned an exception when a request with the following params was sent. SERIALIZED PARAMS = @params', ['@params' => serialize($feedback_api_params)]);
