@@ -60,6 +60,28 @@ function fileSize(backstopDir, relative) {
 }
 
 // Same file name rule as monitor() in readiness.js.
+// The newest capture that failed its readiness checks, for runs that ended
+// before Backstop wrote a report (a failed preflight, for example).
+function failureReason(backstopDir) {
+  const directory = path.join(backstopDir, 'diagnostics');
+  let newest = null;
+  let files = [];
+  try { files = fs.readdirSync(directory).filter(file => file.endsWith('.json')); } catch { return null; }
+  for (const file of files) {
+    try {
+      const full = path.join(directory, file);
+      const data = JSON.parse(fs.readFileSync(full, 'utf8'));
+      if (data.outcome !== 'readiness-failure') continue;
+      const time = fs.statSync(full).mtimeMs;
+      if (!newest || time > newest.time) newest = { time, data };
+    } catch { /* Skip unreadable files. */ }
+  }
+  if (!newest) return null;
+  const { scenario, viewport, stage, error } = newest.data;
+  const text = safeMessage(String(error || 'no error message')).replace(/[`\r\n]+/g, ' ').slice(0, 300);
+  return `${scenario || 'a capture'}${viewport ? ` (${viewport})` : ''} failed at ${stage || 'an unknown step'}: ${text}`;
+}
+
 function diagnostics(backstopDir, kind, pair) {
   const name = `${kind}-${pair.label}-${pair.viewportLabel}`.replace(/[^a-zA-Z0-9_.-]/g, '_');
   try { return JSON.parse(fs.readFileSync(path.join(backstopDir, 'diagnostics', `${name}.json`), 'utf8')); } catch { return null; }
@@ -197,7 +219,8 @@ function gallery(rows, inline) {
 // Builds the comment. maxRows caps the table; inline caps the diff images.
 function render(report, ctx, rows, { maxRows = 30, inline = 6 } = {}) {
   if (!report) {
-    return `${MARKER}\nBackstop did not finish: ${job(ctx)} produced no comparison report for reference \`${ctx.reference}\` and test \`${ctx.target}\`.`;
+    const reason = ctx.failure ? `\n\nReason: ${ctx.failure}` : '';
+    return `${MARKER}\nBackstop did not finish: ${job(ctx)} produced no comparison report for reference \`${ctx.reference}\` and test \`${ctx.target}\`.${reason}`;
   }
   const total = report.tests.length;
   if (!rows.length) {
@@ -328,6 +351,7 @@ async function main(argv = process.argv.slice(2), env = process.env, log = conso
     if (report && !Array.isArray(report.tests)) report = null;
     const ctx = context(options, env, report);
     const rows = report ? failures(report, backstopDir, ctx.base) : [];
+    if (!report) ctx.failure = failureReason(backstopDir);
     const body = summarize(report, ctx, rows, {
       maxRows: Number(args.rows) || 30,
       inline: args.inline === undefined ? 6 : Number(args.inline) || 0,

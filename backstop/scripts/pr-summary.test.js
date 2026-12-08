@@ -179,6 +179,15 @@ test('a job without a report says so, links the job and still posts nothing in a
   assert.match(output, /^Backstop did not finish: \[job 187947\]\(<https:\/\/circleci\.com\/gh\/massgov\/openmass\/187947>\) produced no comparison report for reference `prod` and test `test`\.$/m);
 });
 
+test('a job without a report names the failed readiness step from the diagnostics', async () => {
+  const output = await build(fixture(null, { diagnostics: {
+    'test-preflight-Homepage-desktop': { outcome: 'readiness-failure', scenario: 'preflight-Homepage', viewport: 'desktop', stage: 'warmup', error: 'Expected HTTP 200, received 503 at https://user:secret@stage.mass.gov/' },
+    'test-404-desktop': { outcome: 'ready', scenario: '404', viewport: 'desktop' },
+  } }));
+  assert.match(output, /\n\nReason: preflight-Homepage \(desktop\) failed at warmup: Expected HTTP 200, received 503 at https:\/\/stage\.mass\.gov\/$/m);
+  assert.doesNotMatch(output, /secret/);
+});
+
 test('a large run stays under the GitHub comment limit and points to the report for the rest', async () => {
   const label = 'A'.repeat(150);
   const tests = Array.from({ length: 400 }, (_, index) => pair(`${label}${index}`, 'desktop', { mismatch: '1.00', url: `https://stage.mass.gov/${'x'.repeat(300)}/${index}` }));
