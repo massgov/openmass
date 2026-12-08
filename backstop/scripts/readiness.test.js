@@ -21,6 +21,39 @@ const viewport = { label: 'desktop', width: 800, height: 600 };
 const svg = '<svg xmlns="http://www.w3.org/2000/svg" width="800" height="200"><path fill="green" d="M0 0h400v200H0z"/><path fill="blue" d="M400 0h400v200H400z"/></svg>';
 const homepageNewsImagePath = require('./homepage-news').fixture.path;
 const footer = '<footer class="ma__footer-new"><div class="ma__footer-new__container"><div class="ma__footer-new__navlinks">Links</div><div class="ma__footer-new__copyright">Copyright</div><div class="ma__footer-new__logo">Logo</div></div></footer>';
+// Compares two PNG screenshots. Identical bytes pass at once. Otherwise the
+// images must have the same size and differ in at most maxDiffRatio of their
+// pixels (0.01% by default, ten times stricter than the Backstop
+// misMatchThreshold of 0.1%), because Chromium on Linux can anti-alias an
+// edge at a fractional position differently between two renders of the same
+// layout. assert.deepEqual is not used: on large buffers it builds a diff of
+// the whole buffer, which can use all the memory of a CI container and get
+// the test process killed. On a mismatch both images are saved for review.
+let mismatchCount = 0;
+function assertSameImage(actual, expected, message = 'Screenshots differ', { maxDiffRatio = 0.0001 } = {}) {
+  if (Buffer.isBuffer(actual) && Buffer.isBuffer(expected) && actual.equals(expected)) return;
+  let detail;
+  const a = PNG.sync.read(actual);
+  const b = PNG.sync.read(expected);
+  if (a.width !== b.width || a.height !== b.height) {
+    detail = `sizes ${a.width}x${a.height} and ${b.width}x${b.height}`;
+  } else {
+    let different = 0;
+    for (let i = 0; i < a.data.length; i += 4) {
+      if (a.data[i] !== b.data[i] || a.data[i + 1] !== b.data[i + 1] || a.data[i + 2] !== b.data[i + 2] || a.data[i + 3] !== b.data[i + 3]) different++;
+    }
+    const ratio = different / (a.width * a.height);
+    if (ratio <= maxDiffRatio) return;
+    detail = `${different} of ${a.width * a.height} pixels differ (${(ratio * 100).toFixed(4)}%)`;
+  }
+  const target = process.env.BACKSTOP_TEST_MISMATCH_DIR || os.tmpdir();
+  const name = `backstop-mismatch-${process.pid}-${++mismatchCount}`;
+  fs.mkdirSync(target, { recursive: true });
+  fs.writeFileSync(path.join(target, `${name}-expected.png`), expected);
+  fs.writeFileSync(path.join(target, `${name}-actual.png`), actual);
+  assert.fail(`${message}: ${detail}; images saved as ${path.join(target, name)}-*.png`);
+}
+
 const html = (content = '', script = '') => `<!doctype html><html><head><link rel="stylesheet" href="/style.css"></head><body>${content}${footer}<script>${script}</script></body></html>`;
 
 beforeTests(async () => {
@@ -148,7 +181,7 @@ test('homepage selects the first image path across reordered environments, retai
     const selection = report('Homepage', size, isReference).state.homepageBanner;
     assert.equal(selection.state, 'ready');
     assert.equal(selection.path, new URL(expected.image_url).pathname);
-    if (records[0] === stageAlpha) assert.deepEqual(screenshot, previous);
+    if (records[0] === stageAlpha) assertSameImage(screenshot, previous);
     previous = screenshot;
   }
 });
@@ -442,7 +475,7 @@ test('delayed images, responsive sources, backgrounds and lazy loading settle re
       assert.ok(result.state.images.some(image => image.source.endsWith('/final.svg')));
       assert.ok(result.state.images.some(image => image.source.endsWith('/delayed.svg')));
       assert.equal(result.state.banners[0].size, 'cover');
-      if (previous) assert.deepEqual(screenshot, previous);
+      if (previous) assertSameImage(screenshot, previous);
       previous = screenshot;
     }
   }
@@ -692,7 +725,7 @@ test('confirmed broken images remain in full-page captures while other images an
     assert.equal(result.outcome, 'ready');
     assert.deepEqual(result.imageErrors.map(image => [image.element, image.status]), [['broken', 404], ['invalid', undefined], ['background', 404]]);
     assert.ok(result.imageErrors.every(image => image.error === 'Image failed to load or decode'));
-    if (previous) assert.deepEqual(screenshot, previous, 'Identical broken images in both environments should produce identical screenshots');
+    if (previous) assertSameImage(screenshot, previous, 'Identical broken images in both environments should produce identical screenshots');
     previous = screenshot;
   }
 });
@@ -1112,7 +1145,7 @@ test('homepage news preserves DOM nodes, classes, links and responsive layout wh
         assert.equal(await page.locator('h5, article[style]').count(), 0);
         return page.screenshot({ fullPage: true });
       }, size, async () => {}, isReference);
-      if (previous) assert.deepEqual(screenshot, previous, 'Different news content must produce the same fixture screenshot');
+      if (previous) assertSameImage(screenshot, previous, 'Different news content must produce the same fixture screenshot');
       previous = screenshot;
       assert.equal(report(scenario.label, size, isReference).outcome, 'ready');
       assert.deepEqual(report(scenario.label, size, isReference).homepageNews, { state: 'normalized' });
@@ -1150,7 +1183,7 @@ test('an unexpected homepage news structure is masked or skipped with a diagnost
     assert.ok(result.homepageNews.reason);
     // Different broken structures produce the same masked capture.
     if (state === 'masked') {
-      if (previous) assert.deepEqual(screenshot, previous);
+      if (previous) assertSameImage(screenshot, previous);
       previous = screenshot;
     }
   }
@@ -1208,7 +1241,7 @@ test('video UI checks are independent of identical visual placeholders in refere
       assert.equal(result.state.videoPlayers[0].state, 'placeholder');
       assert.equal(result.state.videoPlayers[0].playerCheck, isReference ? 'rendered' : 'unverified');
       if (!isReference) assert.match(result.state.videoPlayers[0].message, /HTTP 401/);
-      if (previous) assert.deepEqual(screenshot, previous);
+      if (previous) assertSameImage(screenshot, previous);
       previous = screenshot;
     }
     assert.equal(mediaRequests, 0, 'Video bytes must not be requested from the provider');
@@ -1345,7 +1378,7 @@ test('a rendered iframe 404 page appears in both reference and test screenshots'
     assert.equal(result.state.iframes[0].status, '404');
     assert.equal(result.state.iframes[0].state, 'error-page');
     assert.equal(result.state.iframes[0].snapshot, true);
-    if (previous) assert.deepEqual(screenshot, previous);
+    if (previous) assertSameImage(screenshot, previous);
     previous = screenshot;
   }
 });

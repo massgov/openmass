@@ -289,6 +289,7 @@ jobs:
       - image: cimg/node:24.22.1-browsers
         environment:
           PUPPETEER_SKIP_DOWNLOAD: "true"
+          BACKSTOP_TEST_MISMATCH_DIR: /tmp/backstop-mismatch
     steps:
       - attach_workspace: {at: /tmp}
       - restore_cache:
@@ -308,6 +309,9 @@ jobs:
           command: mkdir -p /tmp/results && node --test --test-reporter=spec --test-reporter=junit --test-reporter-destination=stdout --test-reporter-destination=/tmp/results/backstop-scripts.xml backstop/scripts/readiness.test.js
       - store_test_results:
           path: /tmp/results
+      - store_artifacts:
+          path: /tmp/backstop-mismatch
+          destination: backstop-mismatch
 
   # Runs the PHPUnit suite in DDEV, so CI takes PHP, the database image,
   # memcached and Selenium from .ddev/, the same as local development.
