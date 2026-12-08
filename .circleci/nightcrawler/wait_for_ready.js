@@ -1,5 +1,14 @@
 const request = require('request-promise');
 
+const CACHE_BUSTER = '_nightcrawler_readiness';
+
+// Avoid accepting an old cached page as evidence of readiness.
+function cacheBusted(url, hop) {
+  const busted = new URL(url);
+  busted.searchParams.set(CACHE_BUSTER, `${Date.now()}-${hop}`);
+  return busted.toString();
+}
+
 /**
  * Wait for stable HTTP readiness before collecting crawl results.
  * The deadline includes requests and delays, even if a request hangs.
@@ -8,22 +17,21 @@ async function waitForReady(base, requestOptions, {
   timeout = 300000,
   interval = 5000,
   requiredSuccesses = 3,
+  maxRedirects = 5,
   log = console.log,
 } = {}) {
   const deadline = Date.now() + timeout;
+  const origin = new URL(base).origin;
   let successes = 0;
   let lastResult = 'No response received';
 
-  log(`Waiting for ${base} to become ready (up to ${timeout / 1000}s).`);
-
-  while (Date.now() < deadline) {
-    // Avoid accepting an old cached homepage as evidence of readiness.
-    const url = new URL(base);
-    url.searchParams.set('_nightcrawler_readiness', Date.now().toString());
+  // One request, aborted when the overall deadline passes.
+  async function send(uri) {
     const remaining = deadline - Date.now();
+    if (remaining <= 0) throw new Error('Readiness deadline exceeded');
     const probe = request({
       ...requestOptions,
-      uri: url.toString(),
+      uri,
       headers: {
         ...requestOptions.headers,
         'Cache-Control': 'no-cache',
@@ -31,18 +39,12 @@ async function waitForReady(base, requestOptions, {
       timeout: Math.min(requestOptions.timeout || 15000, remaining),
       resolveWithFullResponse: true,
       simple: false,
-      // Another site's successful response cannot establish this site's readiness.
-      followRedirect: response => {
-        const location = response.headers.location;
-        const currentUrl = response.request.uri.href;
-        return !location || (URL.canParse(location, currentUrl) &&
-          new URL(location, currentUrl).origin === url.origin);
-      },
+      // Redirects are followed below, so every hop gets its own cache buster.
+      followRedirect: false,
     });
     let timer;
-
     try {
-      const response = await Promise.race([
+      return await Promise.race([
         probe,
         new Promise((resolve, reject) => {
           timer = setTimeout(() => {
@@ -51,6 +53,35 @@ async function waitForReady(base, requestOptions, {
           }, remaining);
         }),
       ]);
+    }
+    finally {
+      clearTimeout(timer);
+    }
+  }
+
+  // Follows redirects within the target origin. A redirect to another origin
+  // or a malformed Location is returned as it is and does not count as
+  // readiness: another site's successful response says nothing about this one.
+  async function probe() {
+    let uri = cacheBusted(base, 0);
+    let response;
+    for (let hop = 0; hop <= maxRedirects; hop++) {
+      response = await send(uri);
+      const location = response.headers.location;
+      if (response.statusCode < 300 || response.statusCode >= 400 || !location) break;
+      if (!URL.canParse(location, uri)) break;
+      const next = new URL(location, uri);
+      if (next.origin !== origin) break;
+      uri = cacheBusted(next, hop + 1);
+    }
+    return response;
+  }
+
+  log(`Waiting for ${base} to become ready (up to ${timeout / 1000}s).`);
+
+  while (Date.now() < deadline) {
+    try {
+      const response = await probe();
       lastResult = `HTTP ${response.statusCode}`;
       successes = response.statusCode >= 200 && response.statusCode < 300
         ? successes + 1
@@ -59,9 +90,6 @@ async function waitForReady(base, requestOptions, {
     catch (error) {
       successes = 0;
       lastResult = error.message;
-    }
-    finally {
-      clearTimeout(timer);
     }
 
     if (successes === requiredSuccesses && Date.now() < deadline) {

@@ -105,7 +105,7 @@ test('does not accept a healthy redirect destination on another origin', async t
 test('allows redirects within the target origin', async t => {
   let successes = 0;
   const base = await serve(t, (req, res) => {
-    if (req.url === '/home') {
+    if (new URL(req.url, 'http://localhost').pathname === '/home') {
       successes++;
       res.end('Ready');
       return;
@@ -116,6 +116,39 @@ test('allows redirects within the target origin', async t => {
 
   await waitForReady(base, {}, settings);
   assert.equal(successes, 3);
+});
+
+test('keeps cache busting on every redirect hop within the target origin', async t => {
+  const seen = [];
+  const base = await serve(t, (req, res) => {
+    const url = new URL(req.url, 'http://localhost');
+    seen.push({ path: url.pathname, buster: url.searchParams.get('_nightcrawler_readiness') });
+    if (url.pathname === '/') res.writeHead(302, { Location: '/home' });
+    else if (url.pathname === '/home') res.writeHead(301, { Location: '/elsewhere?a=1' });
+    else res.writeHead(200);
+    res.end();
+  });
+
+  await waitForReady(base, {}, settings);
+  assert.equal(seen.length, 9);
+  for (const request of seen) assert.ok(request.buster, `${request.path} must carry a cache buster`);
+  assert.deepEqual(seen.slice(0, 3).map(request => request.path), ['/', '/home', '/elsewhere']);
+  assert.equal(new Set(seen.map(request => request.buster)).size, seen.length, 'Every request gets its own cache buster');
+});
+
+test('a redirect loop within the origin does not count as readiness', async t => {
+  let requests = 0;
+  const base = await serve(t, (req, res) => {
+    requests++;
+    res.writeHead(302, { Location: '/again' });
+    res.end();
+  });
+
+  await assert.rejects(
+    waitForReady(base, {}, { ...settings, timeout: 150, interval: 200, maxRedirects: 2 }),
+    /Last probe: HTTP 302/,
+  );
+  assert.equal(requests, 3);
 });
 
 test('treats malformed redirects as failed probes', async t => {
