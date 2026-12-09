@@ -32,7 +32,7 @@
       drupalSettings.decisionTree.responses = [];
       var currentStep;
       var currentParams;
-      var responseHash;
+      var pendingFocusHash;
       var removeAccordionResizeHandlers;
 
       if (typeof drupalSettings.decisionTree !== 'undefined') {
@@ -83,8 +83,8 @@
       function onHashChange() {
         // Update the destination parameter on edit URLs.
         var hash = window.location.hash;
-        var focusStep = hash === responseHash;
-        responseHash = null;
+        var focusStep = hash === pendingFocusHash;
+        pendingFocusHash = null;
         if (hash) {
           $('a[href*="?destination"]').each(function () {
             var hrefArray = $(this).attr('href').split('#');
@@ -269,13 +269,24 @@
       }
 
       /**
+       * Advances the tree and requests focus after the next step is rendered.
+       */
+      function advanceWithFocus() {
+        var nextHash = '#' + concatParams();
+        if (nextHash !== window.location.hash) {
+          pendingFocusHash = nextHash;
+          window.location.hash = nextHash;
+        }
+      }
+
+      /**
        * Adds custom button/link functionality. Used after content is rendered.
        */
       function initializeButtons() {
         // Start the decision tree.
         $('.ma__decision-tree-node a.start').click(function () {
           currentParams.step = root.startId;
-          window.location.hash = concatParams();
+          advanceWithFocus();
           return false;
         });
 
@@ -297,11 +308,7 @@
             updateParamFromResponses();
           }
 
-          var nextHash = '#' + concatParams();
-          if (nextHash !== window.location.hash) {
-            responseHash = nextHash;
-            window.location.hash = nextHash;
-          }
+          advanceWithFocus();
         });
 
         // Remove the most recent response and go back a step.
