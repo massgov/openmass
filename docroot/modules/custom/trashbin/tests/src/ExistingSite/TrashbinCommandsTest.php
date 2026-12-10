@@ -6,10 +6,12 @@ namespace Drupal\Tests\trashbin\ExistingSite;
 
 use Drupal\Core\Entity\EntityStorageInterface;
 use Drupal\Core\Entity\EntityTypeManagerInterface;
+use Drupal\Core\Path\PathValidatorInterface;
 use Drupal\pathauto\PathautoState;
 use Drupal\redirect\Entity\Redirect;
 use Drupal\trashbin\Drush\Commands\TrashbinCommands;
 use Drupal\trashbin\TrashbinPurgeCandidateQuery;
+use Drupal\trashbin\TrashbinPurgeRedirectGuard;
 use Drupal\trashbin\TrashbinPurgeRedirects;
 use Drush\Config\DrushConfig;
 use Drush\Log\DrushLoggerManager;
@@ -215,6 +217,64 @@ class TrashbinCommandsTest extends MassExistingSiteBase {
   }
 
   /**
+   * Republishing during redirect planning makes the candidate ineligible.
+   */
+  public function testRepublishDuringRedirectPlanningBlocksDeletion(): void {
+    $nid = $this->createTrashedOrgPageWithActivity(10000);
+    $storage = \Drupal::entityTypeManager()->getStorage('node');
+    $old_revision = $storage->loadUnchanged($nid)->getRevisionId();
+    $target = $this->createNode([
+      'type' => 'org_page',
+      'title' => $this->randomMachineName(),
+      'moderation_state' => 'published',
+    ]);
+    $target_path = '/node/' . $target->id();
+    $replacement = Redirect::create([
+      'redirect_source' => ['path' => 'node/' . $nid],
+      'redirect_redirect' => ['uri' => 'internal:' . $target_path],
+      'language' => 'en',
+      'status_code' => 301,
+    ]);
+    $replacement->save();
+    $this->markEntityForCleanup($replacement);
+    $incoming = Redirect::create([
+      'redirect_source' => ['path' => 'trashbin-republished-' . $this->randomMachineName()],
+      'redirect_redirect' => ['uri' => 'entity:node/' . $nid],
+      'language' => 'en',
+      'status_code' => 301,
+    ]);
+    $incoming->save();
+    $this->markEntityForCleanup($incoming);
+    $redirect_storage = \Drupal::entityTypeManager()->getStorage('redirect');
+    $original = $redirect_storage->loadUnchanged($incoming->id())->toArray();
+
+    $published_revision = NULL;
+    $path_validator = \Drupal::service('path.validator');
+    $validator = $this->createMock(PathValidatorInterface::class);
+    $validator->method('getUrlIfValidWithoutAccessCheck')
+      ->willReturnCallback(function ($path) use ($path_validator, $target_path, $nid, $storage, &$published_revision) {
+        if ($path === $target_path && $published_revision === NULL) {
+          $node = $storage->loadUnchanged($nid);
+          $node->set('moderation_state', 'published');
+          $node->save();
+          $published_revision = $node->getRevisionId();
+        }
+        return $path_validator->getUrlIfValidWithoutAccessCheck($path);
+      });
+
+    $this->assertWindowContains('node', 1, [$nid]);
+    $this->createCommand(path_validator: $validator)->purge('node', ['max' => 1, 'days-ago' => 180]);
+
+    $this->assertNotNull($published_revision, 'The test must republish during planning.');
+    $this->assertNotEquals($old_revision, $published_revision);
+    $node = $storage->loadUnchanged($nid);
+    $this->assertNotNull($node);
+    $this->assertSame($published_revision, $node->getRevisionId());
+    $this->assertSame('published', $node->get('moderation_state')->value);
+    $this->assertSame($original, $redirect_storage->loadUnchanged($incoming->id())->toArray());
+  }
+
+  /**
    * A candidate whose entity API state is not trash is never deleted.
    *
    * Even when the SQL layer considers it eligible, the loaded entity is the
@@ -414,18 +474,21 @@ class TrashbinCommandsTest extends MassExistingSiteBase {
   /**
    * Builds the command the same way Drush would, with test config.
    */
-  private function createCommand(bool $simulate = FALSE, ?EntityTypeManagerInterface $etm = NULL): TrashbinCommands {
+  private function createCommand(bool $simulate = FALSE, ?EntityTypeManagerInterface $etm = NULL, ?PathValidatorInterface $path_validator = NULL): TrashbinCommands {
     $command = new TrashbinCommands(
       $etm ?? \Drupal::entityTypeManager(),
       \Drupal::time(),
       $this->purgeCandidateQuery(),
-      new TrashbinPurgeRedirects(
+      $path_validator ? new TrashbinPurgeRedirects(
         \Drupal::database(),
         \Drupal::entityTypeManager(),
         \Drupal::service('path_alias.manager'),
-        \Drupal::service('path.validator'),
+        $path_validator,
         \Drupal::configFactory(),
-      ),
+        \Drupal::languageManager(),
+        $this->purgeCandidateQuery(),
+        \Drupal::service(TrashbinPurgeRedirectGuard::class),
+      ) : \Drupal::service(TrashbinPurgeRedirects::class),
     );
     $logger = new DrushLoggerManager();
     $logger->add('test', new NullLogger());

@@ -4,13 +4,17 @@ declare(strict_types=1);
 
 namespace Drupal\Tests\trashbin\ExistingSite;
 
+use Drupal\Core\Database\IntegrityConstraintViolationException;
 use Drupal\Core\Entity\EntityInterface;
+use Drupal\Core\Entity\EntityStorageException;
 use Drupal\path_alias\Entity\PathAlias;
 use Drupal\pathauto\PathautoState;
 use Drupal\redirect\Entity\Redirect;
+use Drupal\trashbin\TrashbinPurgeRedirectGuard;
 use Drupal\trashbin\TrashbinPurgeRedirects;
 use Drupal\trashbin\UnsafePurgeRedirectException;
 use MassGov\Dtt\MassExistingSiteBase;
+use PHPUnit\Framework\Attributes\DataProvider;
 use weitzman\DrupalTestTraits\Entity\MediaCreationTrait;
 
 /**
@@ -267,6 +271,48 @@ class TrashbinPurgeRedirectsTest extends MassExistingSiteBase {
   }
 
   /**
+   * Requires a matching redirect or a Drupal route at a surviving path.
+   */
+  #[DataProvider('querySpecificReplacementProvider')]
+  public function testQuerySpecificReplacement(string $kind): void {
+    $node = $this->trashedNode();
+    $base = '/node/' . $node->id();
+    $middle = $kind === 'route' ? '/node/' . $this->targetNode()->id() : $this->source();
+    $specific = $this->redirect($middle, 'https://example.com/specific', 301, [], ['campaign' => 'special']);
+    $destination = 'internal:' . $middle . ($kind === 'uri' ? '?campaign=special' : '');
+    $options = $kind === 'options' ? ['query' => ['campaign' => 'special']] : [];
+    $replacement = $this->redirect($base, $destination, 301, $options);
+    $incoming = $this->redirect($this->source(), 'internal:' . $base);
+
+    if ($kind === 'missing') {
+      $this->assertPurgeBlocked($node, 'Missing local replacement', [$replacement, $specific, $incoming]);
+      return;
+    }
+
+    $service = $this->service();
+    $plan = $service->prepare($node);
+    $this->markBridgesForCleanup($plan);
+    $service->delete($node, $plan);
+
+    $this->assertNull(\Drupal::entityTypeManager()->getStorage('node')->loadUnchanged($node->id()));
+    $saved = $this->reload($incoming)->getRedirect();
+    $this->assertSame($destination, $saved['uri']);
+    if ($options) {
+      $this->assertSame($options, $saved['options']);
+    }
+    $this->assertSame($specific->toArray(), $this->reload($specific)->toArray());
+  }
+
+  public static function querySpecificReplacementProvider(): array {
+    return [
+      'query omitted and no route' => ['missing'],
+      'query supplied in the URI' => ['uri'],
+      'query supplied in the options' => ['options'],
+      'query omitted with a fallback route' => ['route'],
+    ];
+  }
+
+  /**
    * Different healthy routes to the same target are not conflicting choices.
    */
   public function testConvergingFriendlyChainsKeepTheirIntermediateDestinations(): void {
@@ -439,22 +485,17 @@ class TrashbinPurgeRedirectsTest extends MassExistingSiteBase {
     $incoming = $this->redirect($this->source(), 'internal:/node/' . $node->id());
     $original = $incoming->toArray();
     $plan = $this->service()->prepare($node);
-    $failing = $this->createMock(EntityInterface::class);
-    $failing->method('getEntityTypeId')->willReturn('node');
-    $failing->method('id')->willReturn($node->id());
-    $failing->method('delete')->willReturnCallback(function () use ($node): void {
-      $node->delete();
-      throw new \RuntimeException('Simulated failure after entity deletion.');
-    });
-    $exception = NULL;
+    $this->assertNotEmpty($plan['create']);
+    $this->markBridgesForCleanup($plan);
+    // A duplicate source fails when bridges are saved after entity deletion.
+    $plan['create'][] = reset($plan['create']);
     try {
-      $this->service()->delete($failing, $plan);
+      $this->service()->delete($node, $plan);
+      $this->fail('A bridge save failure must abort purge.');
     }
-    catch (\Exception $e) {
-      $exception = $e;
+    catch (EntityStorageException $e) {
+      $this->assertInstanceOf(IntegrityConstraintViolationException::class, $e->getPrevious());
     }
-    $this->assertNotNull($exception);
-    $this->assertSame('Simulated failure after entity deletion.', $exception->getMessage());
     $this->assertNotNull(\Drupal::entityTypeManager()->getStorage('node')->load($node->id()));
     $this->assertSame($original, $this->reload($incoming)->toArray());
     $this->assertNotEmpty(\Drupal::entityTypeManager()->getStorage('path_alias')->loadByProperties(['path' => '/node/' . $node->id()]));
@@ -480,6 +521,46 @@ class TrashbinPurgeRedirectsTest extends MassExistingSiteBase {
     }
     $this->assertNotNull(\Drupal::entityTypeManager()->getStorage('node')->load($node->id()));
     $this->assertSame('https://example.com/editor-change', $this->reload($incoming)->getRedirect()['uri']);
+  }
+
+  /**
+   * A redirect saved after planning survives either deletion safety check.
+   */
+  #[DataProvider('lateRedirectProvider')]
+  public function testNewRedirectAfterPlanningBlocksDeletion(bool $cleanup): void {
+    $node = $this->trashedNode();
+    $base = '/node/' . $node->id();
+    $replacement = $this->redirect($base, 'https://example.com/replacement');
+    $service = $this->service();
+    $plan = $service->prepare($node);
+    $late = $this->redirect($this->source(), 'internal:' . $base);
+    $this->assertArrayNotHasKey($late->id(), $plan['originals']);
+
+    try {
+      if ($cleanup) {
+        // Exercise the real cleanup hook as if the insert had landed after
+        // the purge service's final membership check.
+        \Drupal::service(TrashbinPurgeRedirectGuard::class)->delete($node, $plan['originals']);
+      }
+      else {
+        $service->delete($node, $plan);
+      }
+      $this->fail('An unplanned redirect must block deletion.');
+    }
+    catch (UnsafePurgeRedirectException $e) {
+      $this->assertStringContainsString($cleanup ? 'discovered during deletion' : 'appeared after planning', $e->getMessage());
+    }
+
+    $this->assertNotNull(\Drupal::entityTypeManager()->getStorage('node')->loadUnchanged($node->id()));
+    $this->assertSame($late->toArray(), $this->reload($late)->toArray());
+    $this->assertSame($replacement->toArray(), $this->reload($replacement)->toArray());
+  }
+
+  public static function lateRedirectProvider(): array {
+    return [
+      'before final check' => [FALSE],
+      'during delete cleanup' => [TRUE],
+    ];
   }
 
   /**
@@ -530,13 +611,96 @@ class TrashbinPurgeRedirectsTest extends MassExistingSiteBase {
   }
 
   private function service(): TrashbinPurgeRedirects {
-    return new TrashbinPurgeRedirects(
-      \Drupal::database(),
-      \Drupal::entityTypeManager(),
-      \Drupal::service('path_alias.manager'),
-      \Drupal::service('path.validator'),
-      \Drupal::configFactory(),
-    );
+    return \Drupal::service(TrashbinPurgeRedirects::class);
+  }
+
+  /**
+   * Surviving aliases use the same redirect source as inbound requests.
+   */
+  public function testSurvivingAliasUsesSystemPathRedirect(): void {
+    $node = $this->trashedNode();
+    $target = $this->targetNode();
+    $friendly = $this->source();
+    $this->alias($target, $friendly);
+    $alias_redirect = $this->redirect($friendly, 'https://example.com/healthy');
+    $system_redirect = $this->redirect('/node/' . $target->id(), 'internal:' . $this->source());
+    $outgoing = $this->redirect('/node/' . $node->id(), 'internal:' . $friendly);
+    $incoming = $this->redirect($this->source(), 'entity:node/' . $node->id());
+
+    $this->assertPurgeBlocked($node, 'Redirect normalization loop', [$alias_redirect, $system_redirect, $outgoing, $incoming]);
+
+    // A terminal system rule can also normalize back to the same alias.
+    $system_redirect->setRedirect('https://example.com/healthy');
+    $system_redirect->save();
+    $this->assertPurgeBlocked($node, 'Redirect normalization loop', [$alias_redirect, $this->reload($system_redirect), $outgoing, $incoming]);
+  }
+
+  /**
+   * Independent alias edits invalidate a plan without a new node revision.
+   */
+  #[DataProvider('changedAliasProvider')]
+  public function testAliasChangeAfterPlanningBlocksPurge(bool $owned): void {
+    $node = $this->trashedNode();
+    $target = $this->targetNode();
+    $friendly = $this->source();
+    $base = '/node/' . $node->id();
+    $this->alias($owned ? $node : $target, $friendly);
+    $alias_storage = \Drupal::entityTypeManager()->getStorage('path_alias');
+    $records = $alias_storage->loadByProperties(['alias' => $friendly]);
+    $alias = reset($records);
+    $this->redirect($base, $owned ? 'https://example.com/healthy' : 'internal:' . $friendly);
+    $incoming = $this->redirect($this->source(), 'internal:' . $base);
+    $original = $incoming->toArray();
+    $plan = $this->service()->prepare($node);
+
+    if ($owned) {
+      $alias->setAlias($friendly . '-edited');
+    }
+    else {
+      $alias->setPath($base);
+    }
+    $alias->save();
+    $edited = $alias_storage->loadUnchanged($alias->id())->toArray();
+    try {
+      $this->service()->delete($node, $plan);
+      $this->fail('Alias changes must invalidate the purge plan.');
+    }
+    catch (UnsafePurgeRedirectException $e) {
+      $this->assertStringContainsString('retry this entity', $e->getMessage());
+    }
+    $this->assertNotNull(\Drupal::entityTypeManager()->getStorage('node')->loadUnchanged($node->id()));
+    $this->assertSame($original, $this->reload($incoming)->toArray());
+    $this->assertSame($edited, $alias_storage->loadUnchanged($alias->id())->toArray());
+  }
+
+  public static function changedAliasProvider(): array {
+    return ['owned alias renamed' => [TRUE], 'replacement alias reassigned' => [FALSE]];
+  }
+
+  /**
+   * A new redirect on a surviving destination invalidates the plan.
+   */
+  public function testNewReplacementRedirectAfterPlanningBlocksPurge(): void {
+    $node = $this->trashedNode();
+    $target = $this->targetNode();
+    $base = '/node/' . $node->id();
+    $target_path = '/node/' . $target->id();
+    $this->redirect($base, 'internal:' . $target_path);
+    $incoming = $this->redirect($this->source(), 'internal:' . $base);
+    $original = $incoming->toArray();
+    $plan = $this->service()->prepare($node);
+    $late = $this->redirect($target_path, 'internal:' . $this->source());
+    $this->assertArrayNotHasKey($late->id(), $plan['originals']);
+    try {
+      $this->service()->delete($node, $plan);
+      $this->fail('A new replacement redirect must invalidate the purge plan.');
+    }
+    catch (UnsafePurgeRedirectException $e) {
+      $this->assertStringContainsString('Replacement redirects changed during purge', $e->getMessage());
+    }
+    $this->assertNotNull(\Drupal::entityTypeManager()->getStorage('node')->loadUnchanged($node->id()));
+    $this->assertSame($original, $this->reload($incoming)->toArray());
+    $this->assertSame($late->toArray(), $this->reload($late)->toArray());
   }
 
   private function trashedNode(): EntityInterface {

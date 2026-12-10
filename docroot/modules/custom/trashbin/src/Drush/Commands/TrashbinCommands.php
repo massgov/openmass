@@ -6,6 +6,7 @@ namespace Drupal\trashbin\Drush\Commands;
 
 use Drupal\Component\Datetime\TimeInterface;
 use Drupal\Core\Entity\EntityTypeManagerInterface;
+use Drupal\trashbin\StalePurgeCandidateException;
 use Drupal\trashbin\TrashbinPurgeCandidateQuery;
 use Drupal\trashbin\TrashbinPurgeRedirects;
 use Drupal\trashbin\UnsafePurgeRedirectException;
@@ -168,12 +169,19 @@ final class TrashbinCommands extends DrushCommands {
           continue;
         }
 
-        $this->purgeRedirects->delete($entity, $redirect_plan);
+        $this->purgeRedirects->delete($entity, $redirect_plan, $cutoff);
         $deleted++;
         $this->logger()->notice('Deleted "{title}". ID={id}', [
           'title' => $entity->label(),
           'id' => $entity->id(),
         ]);
+      }
+      catch (StalePurgeCandidateException $e) {
+        $this->logger()->notice('Skipping ID={id}. {reason}', [
+          'id' => $id,
+          'reason' => $e->getMessage(),
+        ]);
+        $skipped++;
       }
       catch (UnsafePurgeRedirectException $e) {
         $this->logger()->warning('Skipping ID={id} to preserve its redirects. {reason}', [

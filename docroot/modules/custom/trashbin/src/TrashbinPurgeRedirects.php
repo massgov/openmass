@@ -7,13 +7,18 @@ namespace Drupal\trashbin;
 use Drupal\Component\Utility\UrlHelper;
 use Drupal\Core\Config\ConfigFactoryInterface;
 use Drupal\Core\Database\Connection;
+use Drupal\Core\Database\Statement\FetchAs;
+use Drupal\Core\Entity\ContentEntityInterface;
 use Drupal\Core\Entity\EntityInterface;
 use Drupal\Core\Entity\EntityTypeManagerInterface;
 use Drupal\Core\Language\LanguageInterface;
+use Drupal\Core\Language\LanguageManagerInterface;
 use Drupal\Core\Path\PathValidatorInterface;
 use Drupal\Core\Url;
 use Drupal\path_alias\AliasManagerInterface;
 use Drupal\redirect\Entity\Redirect;
+use Drupal\redirect\Exception\RedirectLoopException;
+use Drupal\redirect\RedirectRepository;
 
 /**
  * Preserves redirects only when content is permanently purged.
@@ -30,20 +35,28 @@ final class TrashbinPurgeRedirects {
     private AliasManagerInterface $aliasManager,
     private PathValidatorInterface $pathValidator,
     private ConfigFactoryInterface $configFactory,
+    private LanguageManagerInterface $languageManager,
+    private TrashbinPurgeCandidateQuery $purgeCandidateQuery,
+    private TrashbinPurgeRedirectGuard $redirectGuard,
   ) {
   }
 
   /**
    * Plans redirect preservation without changing content or redirects.
    *
-   * @return array{updates: array, originals: array, create: array, preserve: array, warnings: array}
-   *   Updates, checks, bridges, retained records, and warnings.
+   * @return array{revision: string|int, paths: array, updates: array, originals: array, create: array, preserve: array, warnings: array}
+   *   The content revision, affected paths, and redirect changes and checks.
    *
    * @throws \Drupal\trashbin\UnsafePurgeRedirectException
    *   If an affected redirect cannot be resolved safely.
    */
-  public function prepare(EntityInterface $entity): array {
+  public function prepare(ContentEntityInterface $entity): array {
     $plan = [
+      'revision' => $entity->getRevisionId(),
+      'paths' => [],
+      'owned_aliases' => [],
+      'alias_lookups' => [],
+      'sources' => [],
       'updates' => [],
       'originals' => [],
       'create' => [],
@@ -55,6 +68,7 @@ final class TrashbinPurgeRedirects {
     }
 
     $base = '/' . $entity->getEntityTypeId() . '/' . $entity->id();
+    $plan['owned_aliases'] = $this->ownedAliasSnapshot($base);
     $paths = [$base => ''];
     $public_aliases = [];
     $aliases = $this->entityTypeManager->getStorage('path_alias')->loadByProperties(['path' => $base]);
@@ -66,6 +80,7 @@ final class TrashbinPurgeRedirects {
       if ($entity->getEntityTypeId() === 'node') {
         $public = str_replace('---unpublished', '', $alias->getAlias());
         $owner = $this->aliasManager->getPathByAlias($public, $alias->language()->getId());
+        $plan['alias_lookups'][$public][$alias->language()->getId()] = $owner;
         if ($owner === $public || $owner === $base) {
           $paths[$public] = '';
           if ($public !== $alias->getAlias()) {
@@ -80,22 +95,9 @@ final class TrashbinPurgeRedirects {
       }
     }
 
+    $plan['paths'] = $paths;
     $storage = $this->entityTypeManager->getStorage('redirect');
-    $query = $storage->getQuery()->accessCheck(FALSE);
-    $sources = array_map(fn($path) => ltrim($path, '/'), array_keys($paths));
-    $matches = $query->orConditionGroup()
-      ->condition('redirect_source__path', $sources, 'IN');
-    // Include every subpath and query/fragment form that Redirect's deletion
-    // hook can remove, as well as aliases which disappear with the entity.
-    foreach (array_keys($paths) as $path) {
-      foreach (['', '/', '?', '#'] as $suffix) {
-        $matches->condition('redirect_redirect__uri', 'internal:' . $path . $suffix, $suffix === '' ? '=' : 'STARTS_WITH');
-      }
-    }
-    foreach (['', '/', '?', '#'] as $suffix) {
-      $matches->condition('redirect_redirect__uri', 'entity:' . $entity->getEntityTypeId() . '/' . $entity->id() . $suffix, $suffix === '' ? '=' : 'STARTS_WITH');
-    }
-    $redirects = $storage->loadMultiple($query->condition($matches)->execute());
+    $redirects = $storage->loadMultiple($this->getAffectedRedirectIds($entity, $paths));
     $automatic = [];
     foreach ($redirects as $redirect) {
       if (isset($public_aliases['/' . $redirect->getSource()['path']])
@@ -111,6 +113,8 @@ final class TrashbinPurgeRedirects {
       'paths' => $paths,
       'automatic' => $automatic,
       'read' => $redirects,
+      'alias_lookups' => $plan['alias_lookups'],
+      'sources' => [],
     ];
     $bridges = [];
     foreach ($redirects as $redirect) {
@@ -118,13 +122,13 @@ final class TrashbinPurgeRedirects {
       $original = $redirect->getRedirect();
       $language = $redirect->language()->getId();
       $source = '/' . $redirect->getSource()['path'];
-      $incoming = $this->ownedSuffix($this->localPath($original, $language), $paths);
+      $incoming = $this->ownedSuffix($this->localPath($original, $language, $context['alias_lookups']), $paths);
       if ($incoming === NULL && !isset($paths[$source])) {
         continue;
       }
       $allow_self = isset($automatic[$id]);
       try {
-        $result = $this->resolve($original, $language, $context, [(string) $id => TRUE], $allow_self);
+        $result = $this->resolve($original, $language, $context, [(string) $id => TRUE], (array) $redirect->getSource()['query'], $allow_self);
       }
       catch (UnsafePurgeRedirectException $e) {
         throw new UnsafePurgeRedirectException('Redirect ' . $id . ' from ' . $source . ' could not be resolved. ' . $e->getMessage(), 0, $e);
@@ -174,17 +178,67 @@ final class TrashbinPurgeRedirects {
       $plan['create'][$key] = $values;
     }
     $plan['originals'] = array_map(fn($redirect) => $this->snapshot($redirect), $context['read']);
+    $plan['alias_lookups'] = $context['alias_lookups'];
+    $plan['sources'] = $context['sources'];
     return $plan;
+  }
+
+  /**
+   * Reads all alias records removed with an entity, bypassing entity caches.
+   */
+  private function ownedAliasSnapshot(string $base): array {
+    return $this->database->select('path_alias', 'a')->fields('a')
+      ->condition('path', $base)->orderBy('id')->execute()->fetchAllAssoc('id', FetchAs::Associative);
+  }
+
+  /**
+   * Finds redirects whose sources or destinations depend on the entity.
+   */
+  private function getAffectedRedirectIds(EntityInterface $entity, array $paths): array {
+    $query = $this->entityTypeManager->getStorage('redirect')->getQuery()->accessCheck(FALSE);
+    $sources = array_map(fn($path) => ltrim($path, '/'), array_keys($paths));
+    $matches = $query->orConditionGroup()
+      ->condition('redirect_source__path', $sources, 'IN');
+    $destinations = array_map(fn($path) => 'internal:' . $path, array_keys($paths));
+    $destinations[] = 'entity:' . $entity->getEntityTypeId() . '/' . $entity->id();
+    foreach ($destinations as $destination) {
+      $matches->condition('redirect_redirect__uri', $destination);
+      foreach (['/', '?', '#'] as $suffix) {
+        $matches->condition('redirect_redirect__uri', $destination . $suffix, 'STARTS_WITH');
+      }
+    }
+    return array_values($query->condition($matches)->execute());
   }
 
   /**
    * Applies redirect changes and entity deletion in one database transaction.
    */
-  public function delete(EntityInterface $entity, array $plan): void {
+  public function delete(ContentEntityInterface $entity, array $plan, ?int $cutoff = NULL): void {
     $transaction = $this->database->startTransaction();
-    $storage = $this->entityTypeManager->hasDefinition('redirect') ? $this->entityTypeManager->getStorage('redirect') : NULL;
+    $entity_storage = $this->entityTypeManager->getStorage($entity->getEntityTypeId());
+    $storage = $plan['paths'] ? $this->entityTypeManager->getStorage('redirect') : NULL;
     try {
+      // A save of the default revision also writes this row. Keep the lock
+      // until the purge commits so a republish cannot pass the final check.
+      $definition = $entity->getEntityType();
+      $id_key = $definition->getKey('id');
+      $locked_id = $this->database->select($definition->getBaseTable(), 'e')
+        ->fields('e', [$id_key])
+        ->condition($id_key, $entity->id())
+        ->forUpdate()
+        ->execute()
+        ->fetchField();
+      $current = $locked_id === FALSE ? NULL : $entity_storage->loadUnchanged($entity->id());
+      if (!$current || (string) $current->getRevisionId() !== (string) $plan['revision']
+        || !$current->hasField('moderation_state') || $current->get('moderation_state')->value !== 'trash'
+        || ($cutoff !== NULL && !$this->purgeCandidateQuery->isEntityEligible($entity->getEntityTypeId(), $entity->id(), $cutoff))) {
+        throw new StalePurgeCandidateException('The entity changed, left trash, or is too recent.');
+      }
       if ($storage) {
+        $affected = $this->getAffectedRedirectIds($current, $plan['paths']);
+        if (array_diff($affected, array_keys($plan['originals']))) {
+          throw new UnsafePurgeRedirectException('An affected redirect appeared after planning; retry this entity.');
+        }
         if ($plan['originals']) {
           $this->database->select('redirect', 'r')
             ->fields('r', ['rid'])
@@ -200,13 +254,40 @@ final class TrashbinPurgeRedirects {
             throw new UnsafePurgeRedirectException('Redirect ' . $id . ' changed during purge; retry this entity.');
           }
         }
+        $alias_paths = array_keys($plan['alias_lookups']);
+        $alias_query = $this->database->select('path_alias', 'a')->fields('a', ['id']);
+        $alias_matches = $alias_query->orConditionGroup()->condition('path', '/' . $entity->getEntityTypeId() . '/' . $entity->id());
+        if ($alias_paths) {
+          $alias_matches->condition('alias', $alias_paths, 'IN');
+        }
+        $alias_query->condition($alias_matches)->orderBy('id')->forUpdate()->execute()->fetchCol();
+        $this->aliasManager->cacheClear();
+        $base = '/' . $entity->getEntityTypeId() . '/' . $entity->id();
+        if ($this->ownedAliasSnapshot($base) !== $plan['owned_aliases']) {
+          throw new UnsafePurgeRedirectException('Entity aliases changed during purge; retry this entity.');
+        }
+        foreach ($plan['alias_lookups'] as $path => $languages) {
+          foreach ($languages as $language => $original) {
+            if ($this->aliasManager->getPathByAlias($path, $language) !== $original) {
+              throw new UnsafePurgeRedirectException('Replacement alias changed during purge; retry this entity.');
+            }
+          }
+        }
+        foreach ($plan['sources'] as $source => $original_ids) {
+          $ids = array_values($storage->getQuery()->accessCheck(FALSE)
+            ->condition('redirect_source__path', $source)->execute());
+          sort($ids);
+          if ($ids !== $original_ids) {
+            throw new UnsafePurgeRedirectException('Replacement redirects changed during purge; retry this entity.');
+          }
+        }
         foreach ($plan['updates'] as $id => $destination) {
           $redirect = $storage->load($id);
           $redirect->set('redirect_redirect', $destination);
           $redirect->save();
         }
       }
-      $entity->delete();
+      $this->redirectGuard->delete($current, $plan['originals']);
       // Entity deletion also removes aliases. Create bridges after that
       // cleanup so an alias-related hook cannot remove them.
       foreach ($plan['create'] as $values) {
@@ -225,7 +306,7 @@ final class TrashbinPurgeRedirects {
     catch (\Throwable $e) {
       $transaction->rollBack();
       $storage?->resetCache();
-      $this->entityTypeManager->getStorage($entity->getEntityTypeId())->resetCache([$entity->id()]);
+      $entity_storage->resetCache([$entity->id()]);
       $this->aliasManager->cacheClear();
       throw $e;
     }
@@ -240,12 +321,12 @@ final class TrashbinPurgeRedirects {
    * @throws \Drupal\trashbin\UnsafePurgeRedirectException
    *   If there is no safe destination for the redirect.
    */
-  private function resolve(array $destination, string $language, array &$context, array $visited, bool $allow_self = FALSE): array {
+  private function resolve(array $destination, string $language, array &$context, array $visited, array $request_query, bool $allow_self = FALSE): array {
     $uri = $destination['uri'];
     if (preg_match('@^https?://@i', $uri)) {
       return ['destination' => $destination, 'target' => $destination];
     }
-    $path = $this->localPath($destination, $language);
+    $path = $this->localPath($destination, $language, $context['alias_lookups']);
     if ($path === NULL) {
       throw new UnsafePurgeRedirectException('Unsupported redirect destination ' . $uri . '.');
     }
@@ -262,10 +343,31 @@ final class TrashbinPurgeRedirects {
       }
     }
 
-    $redirects = $this->entityTypeManager->getStorage('redirect')->loadByProperties([
-      'redirect_source__path' => array_map(fn($candidate) => ltrim($candidate, '/'), array_unique($candidates)),
-    ]);
+    $sources = array_unique(array_map(fn($candidate) => trim($candidate, '/'), $candidates));
+    $storage = $this->entityTypeManager->getStorage('redirect');
+    $redirects = [];
+    foreach ($sources as $source) {
+      $ids = array_values($storage->getQuery()->accessCheck(FALSE)
+        ->condition('redirect_source__path', $source)->execute());
+      sort($ids);
+      $context['sources'][$source] = $ids;
+      $redirects += $storage->loadMultiple($ids);
+    }
     $context['read'] += $redirects;
+    // An unrestricted source can be requested in any enabled language. Check
+    // each language when the surviving path has localized redirects.
+    if ($suffix === NULL && $language === LanguageInterface::LANGCODE_NOT_SPECIFIED) {
+      foreach ($redirects as $redirect) {
+        if ($redirect->language()->getId() !== $language) {
+          return $this->resolveLocalizedDestination($destination, $context, $visited, $request_query);
+        }
+      }
+    }
+    $parts = UrlHelper::parse($uri);
+    $options = $destination['options'] ?? [];
+    $query = ($options['query'] ?? []) + $parts['query'];
+    $passthrough = (bool) $this->configFactory->get('redirect.settings')->get('passthrough_querystring');
+    $next_query = $passthrough ? $query + $request_query : $query;
     $by_source = [];
     foreach ($redirects as $redirect) {
       $redirect_language = $redirect->language()->getId();
@@ -277,40 +379,23 @@ final class TrashbinPurgeRedirects {
       if ($suffix === '' && isset($context['automatic'][$redirect->id()])) {
         continue;
       }
-      $by_source[$redirect->getSource()['path']][$redirect_language][] = $redirect;
+      $source = mb_strtolower($redirect->getSource()['path']);
+      $by_source[$source][$redirect_language][] = $redirect;
     }
-    // Different source paths can intentionally have different replacements.
-    // Prefer the exact destination path, then its unaliased system path. Only
-    // fall back to the other addresses when neither has an explicit redirect.
-    foreach (array_unique([$requested_path, $path]) as $preferred) {
-      $source = ltrim($preferred, '/');
-      if (isset($by_source[$source])) {
-        $by_source = [$source => $by_source[$source]];
-        break;
-      }
+    // Redirect's request subscriber resolves aliases before matching a source.
+    // Removed paths still need their explicit replacements during planning.
+    $preferred_paths = $suffix === NULL ? [$path] : [$requested_path, $path];
+    $preferred = array_unique(array_map(fn($candidate) => mb_strtolower(trim($candidate, '/')), $preferred_paths));
+    $onward = $this->getOnwardRedirects($by_source, $preferred, $language, $path, $suffix, $next_query, $passthrough);
+    if ($suffix === NULL && $onward && $requested_path !== $path) {
+      $this->assertAliasRedirectProgresses($destination, $path, $language, $next_query);
     }
     $results = [];
-    foreach ($by_source as $languages) {
-      if ($language === LanguageInterface::LANGCODE_NOT_SPECIFIED && array_diff(array_keys($languages), [$language])) {
-        if ($suffix === NULL) {
-          return ['destination' => $destination, 'target' => $destination];
-        }
-        throw new UnsafePurgeRedirectException('Language-dependent replacement for ' . $path . '.');
-      }
-      $choices = $languages[$language] ?? $languages[LanguageInterface::LANGCODE_NOT_SPECIFIED];
-      foreach ($choices as $choice) {
-        if ($choice->getSource()['query']) {
-          if ($suffix === NULL) {
-            return ['destination' => $destination, 'target' => $destination];
-          }
-          throw new UnsafePurgeRedirectException('Query-dependent replacement for ' . $path . '.');
-        }
-      }
-      $redirect = reset($choices);
+    foreach ($onward as $redirect) {
       if (isset($visited[$redirect->id()])) {
         throw new UnsafePurgeRedirectException('Redirect loop at ' . $redirect->getSource()['path'] . '.');
       }
-      $next = $this->resolve($redirect->getRedirect(), $language, $context, $visited + [$redirect->id() => TRUE]);
+      $next = $this->resolve($redirect->getRedirect(), $language, $context, $visited + [$redirect->id() => TRUE], $next_query);
       // Compare final targets without flattening the destination we save.
       // Different healthy intermediate paths can reach the same final page.
       $target = $this->transferOptions($destination, $next['target']);
@@ -346,9 +431,6 @@ final class TrashbinPurgeRedirects {
     }
     // Normalize only the comparison target. The saved destination keeps its
     // surviving alias, query string, fragment, and options exactly as stored.
-    $parts = UrlHelper::parse($uri);
-    $options = $destination['options'] ?? [];
-    $query = ($options['query'] ?? []) + $parts['query'];
     $fragment = $options['fragment'] ?? $parts['fragment'];
     if ($query) {
       $options['query'] = $query;
@@ -360,6 +442,104 @@ final class TrashbinPurgeRedirects {
     $target['uri'] = 'internal:/' . $url->getInternalPath();
     $target['options'] = $options;
     return ['destination' => $destination, 'target' => $target];
+  }
+
+  /**
+   * Rejects a redirect subscriber normalization back to the same alias.
+   */
+  private function assertAliasRedirectProgresses(array $destination, string $path, string $language, array $query): void {
+    // Use a fresh repository because its loop detection keeps traversal state.
+    $repository = new RedirectRepository($this->entityTypeManager, $this->database, $this->configFactory);
+    parse_str(UrlHelper::buildQuery($query), $request_query);
+    try {
+      $redirect = $repository->findMatchingRedirect($path, $request_query, $language);
+    }
+    catch (RedirectLoopException $e) {
+      throw new UnsafePurgeRedirectException('Redirect loop at ' . $path . '.', 0, $e);
+    }
+    if (!$redirect) {
+      return;
+    }
+    $request_path = UrlHelper::parse(Url::fromUri($destination['uri'], $destination['options'] ?? [])->toString())['path'];
+    $normalized_path = UrlHelper::parse(Url::fromUserInput($redirect->getSourcePathWithQuery())->toString())['path'];
+    if ($redirect->getSourceUrl() !== $request_path && $normalized_path === $request_path) {
+      throw new UnsafePurgeRedirectException('Redirect normalization loop at ' . $request_path . '.');
+    }
+  }
+
+  /**
+   * Prefers applicable redirects on the exact path, then the system path.
+   */
+  private function getOnwardRedirects(array $by_source, array $preferred, string $language, string $path, ?string $suffix, array $query, bool $passthrough): array {
+    if ($suffix === NULL) {
+      // URL options may contain integers or other scalar types. Match the
+      // query strings Drupal will receive on the next request.
+      parse_str(UrlHelper::buildQuery($query), $request_query);
+      foreach ($preferred as $source) {
+        $match = $this->matchSurvivingRedirect($by_source[$source] ?? [], $source, $language, $request_query, $passthrough);
+        if ($match) {
+          return [$match];
+        }
+      }
+      return [];
+    }
+
+    foreach ($preferred as $source) {
+      if (isset($by_source[$source])) {
+        return [$this->getOwnedPathReplacement($by_source[$source], $language, $path)];
+      }
+    }
+    // Other addresses for the removed route are fallback replacements.
+    return array_map(fn($languages) => $this->getOwnedPathReplacement($languages, $language, $path), $by_source);
+  }
+
+  /**
+   * Resolves a language-neutral link through a surviving localized path.
+   */
+  private function resolveLocalizedDestination(array $destination, array &$context, array $visited, array $request_query): array {
+    $targets = [];
+    foreach ($this->languageManager->getLanguages() as $language) {
+      $result = $this->resolve($destination, $language->getId(), $context, $visited, $request_query);
+      if ($result['destination'] !== $destination) {
+        throw new UnsafePurgeRedirectException('Language-dependent replacement for ' . $destination['uri'] . '.');
+      }
+      $targets[serialize($result['target'])] = $result['target'];
+    }
+    return ['destination' => $destination, 'target' => count($targets) === 1 ? reset($targets) : $destination];
+  }
+
+  /**
+   * Matches the request using Redirect's source hashes and query fallback.
+   */
+  private function matchSurvivingRedirect(array $languages, string $source, string $language, array $query, bool $passthrough): ?Redirect {
+    $queries = $query && $passthrough ? [$query, []] : [$query];
+    foreach ($queries as $candidate_query) {
+      foreach (array_unique([$language, LanguageInterface::LANGCODE_NOT_SPECIFIED]) as $langcode) {
+        $hash = Redirect::generateHash($source, $candidate_query, $langcode);
+        foreach ($languages[$langcode] ?? [] as $redirect) {
+          if ($redirect->getHash() === $hash) {
+            return $redirect;
+          }
+        }
+      }
+    }
+    return NULL;
+  }
+
+  /**
+   * Requires a replacement that can stand in for a removed path.
+   */
+  private function getOwnedPathReplacement(array $languages, string $language, string $path): Redirect {
+    if ($language === LanguageInterface::LANGCODE_NOT_SPECIFIED && array_diff(array_keys($languages), [$language])) {
+      throw new UnsafePurgeRedirectException('Language-dependent replacement for ' . $path . '.');
+    }
+    $choices = $languages[$language] ?? $languages[LanguageInterface::LANGCODE_NOT_SPECIFIED];
+    foreach ($choices as $choice) {
+      if ($choice->getSource()['query']) {
+        throw new UnsafePurgeRedirectException('Query-dependent replacement for ' . $path . '.');
+      }
+    }
+    return reset($choices);
   }
 
   /**
@@ -391,7 +571,7 @@ final class TrashbinPurgeRedirects {
   /**
    * Returns an unaliased local path, including media's download subpath.
    */
-  private function localPath(array $destination, string $language): ?string {
+  private function localPath(array $destination, string $language, array &$lookups): ?string {
     $uri = $destination['uri'];
     if (str_starts_with($uri, 'entity:')) {
       return '/' . Url::fromUri($uri)->getInternalPath();
@@ -401,8 +581,11 @@ final class TrashbinPurgeRedirects {
     }
     $path = UrlHelper::parse(substr($uri, strlen('internal:')))['path'];
     $resolved = $this->aliasManager->getPathByAlias($path, $language);
+    $lookups[$path][$language] = $resolved;
     if ($resolved === $path && str_ends_with($path, '/download')) {
-      $resolved = $this->aliasManager->getPathByAlias(substr($path, 0, -9), $language) . '/download';
+      $parent = substr($path, 0, -9);
+      $lookups[$parent][$language] = $this->aliasManager->getPathByAlias($parent, $language);
+      $resolved = $lookups[$parent][$language] . '/download';
     }
     return $resolved;
   }
