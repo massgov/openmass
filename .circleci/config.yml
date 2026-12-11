@@ -30,6 +30,13 @@ references:
       key: site-composer-v20-{{ checksum "composer.lock" }}
       paths: [ vendor, docroot/core, docroot/modules/contrib, docroot/themes/contrib ]
 
+  # Pin Node for PHP jobs that run JavaScript tools.
+  install_node: &install_node
+    node/install:
+      node-version: "24.22.1"
+      # Use bundled npm instead of upgrading it to the latest release.
+      install-npm: false
+
   # Runs yarn install with caching https://circleci.com/developer/orbs/orb/circleci/node#commands-install-packages.
   yarn_install: &yarn_install
     node/install-packages:
@@ -62,6 +69,19 @@ commands:
           paths:
             - ~/.cache/ms-playwright
 
+  backstop_preflight:
+    description: Require two successful document and stylesheet checks before capture
+    parameters:
+      target:
+        type: string
+      tugboat:
+        type: string
+        default: ""
+    steps:
+      - run:
+          name: Wait for Backstop target readiness
+          command: node backstop/scripts/preflight.js --target="<< parameters.target >>" --tugboat="<< parameters.tugboat >>"
+
   git_configure_user:
     steps:
       - run: git config --global user.email "circleci@example.com"
@@ -88,7 +108,7 @@ parameters:
   # These params for currently used in drush ma:backstop. target is declared later.
   reference:
     type: string
-    default: ""
+    default: "prod"
   tugboat:
     type: string
     default: ""
@@ -138,6 +158,7 @@ jobs:
     docker:
       - image: cimg/php:8.4-node
     steps:
+      - *install_node
       - checkout
       - *restore_composer_cache
       - run: {name: 'Composer install', command: 'composer install --no-interaction --optimize-autoloader'}
@@ -153,6 +174,7 @@ jobs:
 #    docker:
 #      - image: cimg/php:8.4-node
 #    steps:
+#      - *install_node
 #      - checkout
 #      - *restore_composer_cache
 #      - run: {name: 'Composer install', command: 'composer install --no-interaction --optimize-autoloader'}
@@ -193,6 +215,7 @@ jobs:
     docker:
       - image: cimg/php:8.4-node
     steps:
+      - *install_node
       - attach_workspace: {at: /tmp}
       - run:
           #Fail when there is no PR. This helps avoid false positives given by Danger when no PR exists.
@@ -239,6 +262,7 @@ jobs:
     docker:
       - image: cimg/php:8.4-node
     steps:
+      - *install_node
       - attach_workspace: {at: /tmp }
       - *vendor_bin_add_path
       # Validate .json and check if it is in sync with the .lock file
@@ -251,10 +275,45 @@ jobs:
       # - run: scripts/phpcs-new-files
       # Lint javascript
       - run: yarn run eslint --debug --ignore-path '.eslintignore' 'docroot/modules/custom/**/*.js' 'docroot/themes/custom/**/*.js' 2>&1
+      # Nightcrawler readiness and retry tests (local servers only, a few seconds).
+      - run: node --test .circleci/nightcrawler/wait_for_ready.test.js .circleci/nightcrawler/retry_driver.test.js
       # Check coding standards with php code sniffer. See phpcs.xml
       - run: vendor/bin/phpcs -v -n -s
       # Lint Twig
       - run: vendor/bin/twig-cs-fixer --level=notice lint docroot/themes/custom docroot/modules/custom --no-interaction
+
+  # Chromium readiness tests for the Backstop capture scripts in
+  # backstop/scripts. They run Chromium against local servers only and need
+  # docroot/core and the Node packages from the build workspace.
+  test_backstop_scripts:
+    working_directory: /tmp/code
+    docker:
+      - image: cimg/node:24.22.1-browsers
+        environment:
+          PUPPETEER_SKIP_DOWNLOAD: "true"
+          BACKSTOP_TEST_MISMATCH_DIR: /tmp/backstop-mismatch
+    steps:
+      - attach_workspace: {at: /tmp}
+      - restore_cache:
+          name: Restore Playwright browser cache
+          keys:
+            - playwright-v1-{{ arch }}-{{ checksum "yarn.lock" }}
+      - run:
+          name: Install Playwright Chromium
+          command: ./node_modules/.bin/playwright install chromium
+      - save_cache:
+          name: Save Playwright browser cache
+          key: playwright-v1-{{ arch }}-{{ checksum "yarn.lock" }}
+          paths:
+            - ~/.cache/ms-playwright
+      - run:
+          name: Backstop readiness tests
+          command: mkdir -p /tmp/results && node --test --test-reporter=spec --test-reporter=junit --test-reporter-destination=stdout --test-reporter-destination=/tmp/results/backstop-scripts.xml backstop/scripts/readiness.test.js
+      - store_test_results:
+          path: /tmp/results
+      - store_artifacts:
+          path: /tmp/backstop-mismatch
+          destination: backstop-mismatch
 
   # Runs the PHPUnit suite in DDEV, so CI takes PHP, the database image,
   # memcached and Selenium from .ddev/, the same as local development.
@@ -425,6 +484,7 @@ jobs:
     docker:
       - image: cimg/php:8.4-node
     steps:
+      - *install_node
       - attach_workspace: {at: /tmp}
       - *vendor_bin_add_path
       - *no_host_check
@@ -465,6 +525,8 @@ jobs:
     steps:
       - checkout
       - install_backstop
+      - backstop_preflight:
+          target: << parameters.target >>
       - run:
           name: "Setup environment variables"
           command: |
@@ -484,6 +546,8 @@ jobs:
           destination: backstop-<< parameters.target >>-<< parameters.list >>-<< parameters.viewport >>-latest
       - store_artifacts:
           path: backstop/reference
+      - store_artifacts:
+          path: backstop/diagnostics
       - run:
           name: Save Build Number
           command: |
@@ -527,6 +591,9 @@ jobs:
     steps:
       - checkout
       - install_backstop
+      - backstop_preflight:
+          target: << parameters.target >>
+          tugboat: << parameters.tugboat >>
       - run:
           name: "Setup environment variables"
           command: |
@@ -536,11 +603,14 @@ jobs:
       - when:
           condition: << parameters.force-reference >>
           steps:
+            - backstop_preflight:
+                target: << parameters.reference >>
+                tugboat: << parameters.tugboat >>
             - run:
                 name: Capture Backstop Reference Screenshots
                 working_directory: backstop
                 command: |
-                  ../node_modules/.bin/backstop reference --target=<< parameters.target >> --list=<< parameters.list >> --viewport=<< parameters.viewport >> ${CACHEBUSTER} --config backstop.js
+                  ../node_modules/.bin/backstop reference --target="<< parameters.reference >>" --list=<< parameters.list >> --viewport=<< parameters.viewport >> --tugboat="<< parameters.tugboat >>" ${CACHEBUSTER} --config backstop.js
       - unless:
           condition: << parameters.force-reference >>
           steps:
@@ -594,7 +664,7 @@ jobs:
             - run:
                 name: Backstop test (Tugboat target)
                 working_directory: backstop
-                command: ../node_modules/.bin/backstop --config=backstop.js test --target=<< parameters.target >> --list=<< parameters.list >> --viewport=<< parameters.viewport >> --tugboat=<< parameters.tugboat >> ${CACHEBUSTER}
+                command: ../node_modules/.bin/backstop --config=backstop.js test --target=<< parameters.target >> --list=<< parameters.list >> --viewport=<< parameters.viewport >> --tugboat="<< parameters.tugboat >>" ${CACHEBUSTER}
       - unless:
           condition: << parameters.tugboat >>
           steps:
@@ -731,6 +801,11 @@ workflows:
               <<: *branch_ignore
       - test:
           name: test-phpunit
+          requires: [build]
+          filters:
+            branches:
+              <<: *branch_ignore
+      - test_backstop_scripts:
           requires: [build]
           filters:
             branches:
@@ -1168,6 +1243,7 @@ workflows:
           list: << pipeline.parameters.list >>
           viewport: << pipeline.parameters.viewport >>
           cachebuster: << pipeline.parameters.cachebuster >>
+          save-build: << pipeline.parameters.save-build >>
 
   backstop_compare:
     when:
@@ -1176,11 +1252,13 @@ workflows:
         - equal: [ backstop_compare, << pipeline.parameters.trigger_workflow >> ]
     jobs:
       - backstop_test:
+          reference: << pipeline.parameters.reference >>
           target: << pipeline.parameters.target >>
           list: << pipeline.parameters.list >>
           viewport: << pipeline.parameters.viewport >>
           tugboat: << pipeline.parameters.tugboat >>
           cachebuster: << pipeline.parameters.cachebuster >>
+          force-reference: << pipeline.parameters.force-reference >>
 
 # Nightly deploy develop branch (with the latest Mayflower develop branch) to the CD environment, runs at 11:00PM EST.
 # Add the backstop one in here
