@@ -1,8 +1,9 @@
 name: mass
+ddev_version_constraint: '>= v1.25.0'
 type: drupal10
 docroot: docroot
 php_version: "8.4"
-nodejs_version: "24.21.0"
+nodejs_version: "24.22.1"
 webserver_type: apache-fpm
 omit_containers:
   - db
@@ -32,6 +33,7 @@ web_environment:
   - MASS_ORG_ACCESS_ENFORCE=true
   - MASS_PURGERS
   - MASS_MAILCHIMP
+  - AKAMAI_REST_API_URL
 #  - BROWSERTEST_OUTPUT_DIRECTORY=/tmp
   - BROWSERTEST_OUTPUT_BASE_URL=https://mass.local:$DDEV_ROUTER_HTTPS_PORT
   # Acquia Cloud - v2

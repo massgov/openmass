@@ -8,12 +8,12 @@ use Drupal\user\Entity\Role;
 use Drupal\taxonomy\Entity\Term;
 use Drupal\taxonomy\Entity\Vocabulary;
 use Drupal\user\UserInterface;
-use MassGov\Dtt\MassExistingSiteSelenium2DriverTestBase;
+use weitzman\DrupalTestTraits\ExistingSiteSelenium2DriverTestBase;
 
 /**
  * Real user interaction tests for friendly redirects.
  */
-class FriendlyRedirectsUiTest extends MassExistingSiteSelenium2DriverTestBase {
+class FriendlyRedirectsUiTest extends ExistingSiteSelenium2DriverTestBase {
 
   /**
    * Creates and returns a user with editor permissions.

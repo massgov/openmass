@@ -3,12 +3,12 @@
 namespace Drupal\Tests\mass_content\ExistingSiteJavascript;
 
 use Drupal\mass_content_moderation\MassModeration;
-use MassGov\Dtt\MassExistingSiteSelenium2DriverTestBase;
+use weitzman\DrupalTestTraits\ExistingSiteSelenium2DriverTestBase;
 
 /**
  * Ensures GTM is generated properly.
  */
-class GoogleTagManagerTest extends MassExistingSiteSelenium2DriverTestBase {
+class GoogleTagManagerTest extends ExistingSiteSelenium2DriverTestBase {
 
   /**
    * Tests GTM on Homepage.
