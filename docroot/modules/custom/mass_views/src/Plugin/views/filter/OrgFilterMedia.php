@@ -65,6 +65,10 @@ class OrgFilterMedia extends FilterPluginBase implements ContainerFactoryPluginI
       '#type' => 'entity_autocomplete',
       '#target_type' => 'node',
       '#tags' => TRUE,
+      // The textfield default of 128 characters fits only one or two
+      // organization labels. Allow the same length as core's autocomplete
+      // widget so several organizations can be selected.
+      '#maxlength' => 1024,
       '#selection_settings' => [
         'target_bundles' => ['org_page'],
       ],

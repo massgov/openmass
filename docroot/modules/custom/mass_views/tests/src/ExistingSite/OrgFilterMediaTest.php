@@ -52,6 +52,31 @@ class OrgFilterMediaTest extends MassExistingSiteBase {
   }
 
   /**
+   * Organization labels longer than 128 characters in total are accepted.
+   */
+  public function testLongOrganizationInputIsAccepted(): void {
+    $prefix = 'DP-48656-' . $this->randomMachineName(8);
+    $long_name = ' Department of Telecommunications and Cable Long Organization Name';
+    $org_a = $this->createOrgPage($prefix . ' a' . $long_name);
+    $org_b = $this->createOrgPage($prefix . ' b' . $long_name);
+    $doc_a = $this->createDocument($prefix . ' doc a', [$org_a]);
+    $doc_b = $this->createDocument($prefix . ' doc b', [$org_b]);
+
+    $input = $org_a->label() . ' (' . $org_a->id() . '), ' . $org_b->label() . ' (' . $org_b->id() . ')';
+    $this->assertGreaterThan(128, mb_strlen($input));
+
+    $this->drupalLogin($this->createUser([], NULL, TRUE));
+    $this->drupalGet('admin/ma-dash/documents', ['query' => ['media_org_filter' => $input]]);
+
+    $session = $this->assertSession();
+    $session->statusCodeEquals(200);
+    $session->elementAttributeContains('css', 'input[name="media_org_filter"]', 'maxlength', '1024');
+    $session->pageTextNotContains('cannot be longer than');
+    $session->pageTextContains($doc_a->label());
+    $session->pageTextContains($doc_b->label());
+  }
+
+  /**
    * Loads all_documents page_1 with the Organization filter preset.
    *
    * @param \Drupal\node\NodeInterface[] $orgs
