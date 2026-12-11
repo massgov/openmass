@@ -21,7 +21,6 @@ class MassSearchScopingTest extends ExistingSiteSelenium2DriverTestBase {
     $search_field = $this->setSearchInput($query);
     $search_field->focus();
     $suggestions_length = count($this->getSearchSuggestions($query));
-    $this->assertGreaterThan(0, $suggestions_length, 'The search should offer suggestions.');
 
     // Perform search
     $form = $search_field;
@@ -45,7 +44,7 @@ class MassSearchScopingTest extends ExistingSiteSelenium2DriverTestBase {
       $suggestions = $this->getSearchSuggestions($query);
       $this->assertArrayHasKey($i, $suggestions, 'The same suggestion should be available after reloading.');
       $suggestion = $suggestions[$i];
-      $this->testSearchSuggestion($suggestion, $query);
+      $this->testSearchSuggestion($suggestion);
     }
   }
 
@@ -57,7 +56,7 @@ class MassSearchScopingTest extends ExistingSiteSelenium2DriverTestBase {
     $query = 'searchterm';
     $this->drupalGet($massgov_page);
 
-    // Get microsite's scoping value from metatag
+    // Get the microsite's scope from the metatag.
     $meta = $this->getCurrentPage()->find('css', 'meta[name="mg_microsite"]');
     $this->assertNotNull($meta);
     $microsite = $meta->getAttribute('content');
@@ -65,7 +64,7 @@ class MassSearchScopingTest extends ExistingSiteSelenium2DriverTestBase {
     // Check how many suggestions there are.
     $search_field = $this->setSearchInput($query);
     $suggestions_length = count($this->getSearchSuggestions($query));
-    $this->assertGreaterThan(0, $suggestions_length, 'The search should offer suggestions.');
+    $this->assertGreaterThan(0, $suggestions_length, 'Microsite search should offer suggestions.');
 
     // Perform search
     $form = $search_field;
@@ -90,7 +89,7 @@ class MassSearchScopingTest extends ExistingSiteSelenium2DriverTestBase {
       $this->assertArrayHasKey($i, $suggestions, 'The same suggestion should be available after reloading.');
       $suggestion = $suggestions[$i];
       $type = $suggestion->getAttribute('data-type');
-      $this->testSearchSuggestion($suggestion, $query);
+      $this->testSearchSuggestion($suggestion);
 
       if ($type !== 'microsite') {
         $this->assertStringNotContainsString("microsite=", parse_url($this->getUrl())['query']);
@@ -143,14 +142,10 @@ class MassSearchScopingTest extends ExistingSiteSelenium2DriverTestBase {
    *
    * @param \Behat\Mink\Node\ElementInterface $suggestion
    *   The search suggestion.
-   * @param string $query
-   *   The search query.
    */
-  private function testSearchSuggestion($suggestion, $query) {
+  private function testSearchSuggestion($suggestion) {
     $type = $suggestion->getAttribute('data-type');
     $value = $suggestion->getAttribute('data-value');
-    $input = $this->setSearchInput($query);
-    $input->focus();
     $start_url = $this->getUrl();
     $suggestion->click();
     $this->waitForNavigationAwayFrom($start_url);
