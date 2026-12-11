@@ -5,6 +5,7 @@ namespace Drupal\Tests\mass_content\ExistingSiteJavascript;
 use Drupal\mass_content_moderation\MassModeration;
 use Drupal\node\Entity\Node;
 use Exception;
+use WebDriver\Exception\StaleElementReference;
 use weitzman\DrupalTestTraits\ExistingSiteSelenium2DriverTestBase;
 
 /**
@@ -351,47 +352,39 @@ class AllContentViewTest extends ExistingSiteSelenium2DriverTestBase {
   /**
    * Waits for a bulk operation batch to hand the editor back to the view.
    */
-  private function waitForBatchToFinish() {
+  private function waitForBatchToFinish(float $previous_time_origin): void {
+    // The Watch action starts and ends on All Content. Require a new document
+    // so the original view cannot satisfy the wait before the batch starts.
     $this->assertTrue(
       $this->getSession()->wait(
         120000,
-        'window.location.pathname.indexOf("/admin/content") !== -1'
+        'performance.timeOrigin !== ' . json_encode($previous_time_origin, JSON_THROW_ON_ERROR)
+          . ' && window.location.pathname.endsWith("/admin/content")'
       ),
       'The batch should finish and return to All Content.'
     );
-    // window.location is already All Content while Mink still holds the batch
-    // document, so reload() would reload the batch URL. Visit the browser's
-    // URL, then retry the read: Chrome 152 reports the old document as stale
-    // until that navigation finishes.
-    $href = $this->getSession()->evaluateScript('return window.location.href;');
-    $this->assertIsString($href);
-    $this->getSession()->visit($href);
-    $this->assertNotNull($this->assertSession()->waitForElement('css', '.view.view-content'));
-    $this->assertDocumentTextDoesNotContain(
-      'An error has occurred',
-      'The website encountered an unexpected error',
-    );
+    $text = $this->readablePageText('.view.view-content');
+    $this->assertStringNotContainsString('An error has occurred', $text);
+    $this->assertStringNotContainsString('The website encountered an unexpected error', $text);
   }
 
   /**
-   * Reads the current page once Chrome has finished replacing the document.
+   * Waits for the expected page before reading its text.
    */
-  private function readablePageText(): string {
-    $text = $this->getSession()->getPage()->waitFor(15, function ($page) {
-      return $page->getText();
+  private function readablePageText(string $selector): string {
+    $text = $this->getSession()->getPage()->waitFor(15, function ($page) use ($selector) {
+      try {
+        if ($page->has('css', $selector)) {
+          return $page->getText();
+        }
+      }
+      catch (StaleElementReference) {
+        // Chrome can replace the document between finding and reading it.
+      }
+      return FALSE;
     });
-    $this->assertIsString($text, 'The page should be readable after navigation.');
+    $this->assertIsString($text, "The page should be readable after finding $selector.");
     return $text;
-  }
-
-  /**
-   * Asserts the settled page does not contain any of the given snippets.
-   */
-  private function assertDocumentTextDoesNotContain(string ...$snippets): void {
-    $text = $this->readablePageText();
-    foreach ($snippets as $snippet) {
-      $this->assertStringNotContainsString($snippet, $text);
-    }
   }
 
   /**
@@ -428,8 +421,7 @@ class AllContentViewTest extends ExistingSiteSelenium2DriverTestBase {
       'Applying the action should lead to the action configuration form.'
     );
     $this->assertSession()->addressMatches('/views-bulk-operations\/configure\/content\//');
-    $this->assertNotNull($this->assertSession()->waitForElement('css', 'form#views-bulk-operations-configure-action'));
-    $text = $this->readablePageText();
+    $text = $this->readablePageText('form#views-bulk-operations-configure-action');
     $this->assertStringNotContainsString('The website encountered an unexpected error', $text);
     foreach ($nodes as $node) {
       $this->assertStringContainsString($node->getTitle(), $text);
@@ -444,8 +436,9 @@ class AllContentViewTest extends ExistingSiteSelenium2DriverTestBase {
     $nodes = $this->createPagesWithPrefix($prefix, 3);
 
     $page = $this->filterByTitle($prefix, 3);
+    $time_origin = $this->getSession()->evaluateScript('return performance.timeOrigin;');
     $this->applyActionToRows($page, 3, 'Watch');
-    $this->waitForBatchToFinish();
+    $this->waitForBatchToFinish($time_origin);
 
     $flag = \Drupal::service('flag')->getFlagById('watch_content');
     foreach ($nodes as $node) {
@@ -482,8 +475,9 @@ class AllContentViewTest extends ExistingSiteSelenium2DriverTestBase {
     $configure = $this->getCurrentPage();
     $configure->checkField('node[page][_field_selector][field_reusable_label]');
     $configure->fillField('node[page][field_reusable_label][0][target_id]', $label);
+    $time_origin = $this->getSession()->evaluateScript('return performance.timeOrigin;');
     $configure->pressButton('Apply');
-    $this->waitForBatchToFinish();
+    $this->waitForBatchToFinish($time_origin);
 
     $terms = \Drupal::entityTypeManager()->getStorage('taxonomy_term')
       ->loadByProperties(['vid' => 'label', 'name' => $label]);

@@ -21,6 +21,7 @@ class MassSearchScopingTest extends ExistingSiteSelenium2DriverTestBase {
     $search_field = $this->setSearchInput($query);
     $search_field->focus();
     $suggestions_length = count($this->getSearchSuggestions($query));
+    $this->assertGreaterThan(0, $suggestions_length, 'The search should offer suggestions.');
 
     // Perform search
     $form = $search_field;
@@ -33,7 +34,7 @@ class MassSearchScopingTest extends ExistingSiteSelenium2DriverTestBase {
 
     // Assert search results are scoped to microsite.
     $search_url = parse_url($this->getUrl());
-    $this->assertIsString('search.mass.gov', $search_url['host']);
+    $this->assertSame('search.mass.gov', $search_url['host'] ?? NULL);
     $this->assertEquals($search_url['query'], "q=$query");
 
     // Check each suggestion.
@@ -42,9 +43,7 @@ class MassSearchScopingTest extends ExistingSiteSelenium2DriverTestBase {
       // including the previous search query (microsite= stays in the URL).
       $this->drupalGet($massgov_page);
       $suggestions = $this->getSearchSuggestions($query);
-      if (!isset($suggestions[$i])) {
-        continue;
-      }
+      $this->assertArrayHasKey($i, $suggestions, 'The same suggestion should be available after reloading.');
       $suggestion = $suggestions[$i];
       $this->testSearchSuggestion($suggestion, $query);
     }
@@ -66,6 +65,7 @@ class MassSearchScopingTest extends ExistingSiteSelenium2DriverTestBase {
     // Check how many suggestions there are.
     $search_field = $this->setSearchInput($query);
     $suggestions_length = count($this->getSearchSuggestions($query));
+    $this->assertGreaterThan(0, $suggestions_length, 'The search should offer suggestions.');
 
     // Perform search
     $form = $search_field;
@@ -78,7 +78,7 @@ class MassSearchScopingTest extends ExistingSiteSelenium2DriverTestBase {
 
     // Assert search results are scoped to microsite.
     $search_url = parse_url($this->getUrl());
-    $this->assertIsString('search.mass.gov', $search_url['host']);
+    $this->assertSame('search.mass.gov', $search_url['host'] ?? NULL);
     $this->assertStringContainsString("microsite=$microsite", $search_url['query']);
 
     // Check each suggestion.
@@ -87,9 +87,7 @@ class MassSearchScopingTest extends ExistingSiteSelenium2DriverTestBase {
       // including the previous search query (microsite= stays in the URL).
       $this->drupalGet($massgov_page);
       $suggestions = $this->getSearchSuggestions($query);
-      if (!isset($suggestions[$i])) {
-        continue;
-      }
+      $this->assertArrayHasKey($i, $suggestions, 'The same suggestion should be available after reloading.');
       $suggestion = $suggestions[$i];
       $type = $suggestion->getAttribute('data-type');
       $this->testSearchSuggestion($suggestion, $query);
@@ -157,7 +155,7 @@ class MassSearchScopingTest extends ExistingSiteSelenium2DriverTestBase {
     $suggestion->click();
     $this->waitForNavigationAwayFrom($start_url);
     $search_url = parse_url($this->getUrl());
-    $this->assertIsString('search.mass.gov', $search_url['host']);
+    $this->assertSame('search.mass.gov', $search_url['host'] ?? NULL);
     if ($type && $value) {
       $this->assertStringContainsString("$type=$value", $search_url['query']);
     }

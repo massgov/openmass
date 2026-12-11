@@ -4,6 +4,7 @@ namespace Drupal\Tests\mass_hierarchy\ExistingSiteJavascript;
 
 use Drupal\user\Entity\User;
 use Drupal\taxonomy\Entity\Term;
+use WebDriver\Exception\StaleElementReference;
 use weitzman\DrupalTestTraits\ExistingSiteSelenium2DriverTestBase;
 use weitzman\DrupalTestTraits\ScreenShotTrait;
 
@@ -236,12 +237,22 @@ class ChangeParentViewTest extends ExistingSiteSelenium2DriverTestBase {
     $this->assertTrue($this->assertSession()->waitForText("Updated parent for {$child2['title']}"));
     $this->htmlOutput();
 
-    // Reload and ensure it has no children. The reload returns before Chrome
-    // replaces the document, so read the page through a wait that retries a
-    // stale element.
-    $this->getSession()->reload();
-    $text = $this->getSession()->getPage()->waitFor(15, function ($page) {
-      return $page->getText();
+    // Wait for a new document before checking the original parent's page.
+    $session = $this->getSession();
+    $time_origin = $session->evaluateScript('return performance.timeOrigin;');
+    $session->reload();
+    $this->assertTrue($session->wait(
+      15000,
+      'performance.timeOrigin !== ' . json_encode($time_origin, JSON_THROW_ON_ERROR)
+        . ' && document.readyState === "complete"',
+    ), 'The move-children page should finish reloading.');
+    $text = $session->getPage()->waitFor(15, function ($page) {
+      try {
+        return $page->getText();
+      }
+      catch (StaleElementReference) {
+        return FALSE;
+      }
     });
     $this->assertIsString($text, 'The move-children page should be readable after reload.');
     $this->assertStringNotContainsString($child1['title'], $text);
@@ -302,7 +313,7 @@ class ChangeParentViewTest extends ExistingSiteSelenium2DriverTestBase {
     $button = $this->getCurrentPage()->findButton('Change parent');
     $this->assertNotNull($button, 'The "Change parent" button was not found.');
     $button->click();
-    $this->assertSession()->waitForField('New parent');
+    $this->assertNotNull($this->assertSession()->waitForField('New parent'));
 
     // Bulk updating to the new parent (second parent).
     // "Title (nid)" is the value entity autocomplete submits. A bare title
@@ -312,7 +323,7 @@ class ChangeParentViewTest extends ExistingSiteSelenium2DriverTestBase {
     $button = $this->getCurrentPage()->findButton('Change parent');
     $this->assertNotNull($button, 'The "Change parent" button was not found.');
     $button->click();
-    $this->getSession()->wait(3000);
+    $this->assertTrue($this->assertSession()->waitForText("Updated parent for {$child1['title']}"));
 
     /** @var \Drupal\Node\NodeStorage */
     $node_storage = \Drupal::entityTypeManager()->getStorage('node');
