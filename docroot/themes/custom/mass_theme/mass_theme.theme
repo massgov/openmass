@@ -3873,6 +3873,13 @@ function mass_theme_preprocess_block(&$variables) {
 function mass_theme_preprocess_menu(&$variables) {
   // Use this formatting for Utility nav.
   if (array_key_exists('menu_name', $variables) && $variables['menu_name'] == 'utility') {
+    // The State Organizations link is hidden on its destination route.
+    $variables['#cache']['contexts'][] = 'route';
+    $route_match = \Drupal::routeMatch();
+    $current_node_uri = $route_match->getRouteName() === 'entity.node.canonical'
+      ? 'entity:node/' . $route_match->getRawParameter('node')
+      : NULL;
+
     // Get Theme settings languages if available.
     $selected_languages = \Drupal::service('Drupal\Core\Extension\ThemeSettingsProvider')->getSetting('languages', 'mass_theme');
     if ($selected_languages) {
@@ -3896,6 +3903,7 @@ function mass_theme_preprocess_menu(&$variables) {
       $variables['languages'] = implode(',', $selected_languages);
       $variables['#attached']['drupalSettings']['massTheme']['googleTranslateLanguages'] = $google_translate_languages;
     }
+    $items = [];
     foreach ($variables['items'] as &$item) {
       if ($item['url']->isRouted()) {
         $ref_node = $item['url']->getRouteParameters();
@@ -3924,8 +3932,12 @@ function mass_theme_preprocess_menu(&$variables) {
 
           if ($node->hasField('field_links') && $node->getTitle() != 'Log in to...') {
             $links = [];
+            $filter_self_links = $current_node_uri !== NULL && $item['title'] === 'State Organizations';
             foreach ($node->get('field_links') as $link) {
               $uri = $link->uri;
+              if ($filter_self_links && $uri === $current_node_uri) {
+                continue;
+              }
               $is_external = UrlHelper::isExternal($uri);
               $links[] = [
                 'type' => $is_external ? 'external' : 'internal',
@@ -3935,6 +3947,9 @@ function mass_theme_preprocess_menu(&$variables) {
               if (!$is_external && strpos($uri, 'entity:node') !== FALSE) {
                 $variables['#cache']['tags'][] = 'node:' . preg_replace('/\D/', '', $uri);
               }
+            }
+            if ($filter_self_links && !$links) {
+              continue;
             }
             $panel['links'] = $links;
           }
