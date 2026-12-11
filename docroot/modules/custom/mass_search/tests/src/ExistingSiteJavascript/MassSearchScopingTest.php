@@ -2,12 +2,12 @@
 
 namespace Drupal\Tests\mass_search\ExistingSiteJavascript;
 
-use MassGov\Dtt\MassExistingSiteSelenium2DriverTestBase;
+use weitzman\DrupalTestTraits\ExistingSiteSelenium2DriverTestBase;
 
 /**
  * Tests "Search" scoping.
  */
-class MassSearchScopingTest extends MassExistingSiteSelenium2DriverTestBase {
+class MassSearchScopingTest extends ExistingSiteSelenium2DriverTestBase {
 
   /**
    * Tests the default search experience with no additional scoping.

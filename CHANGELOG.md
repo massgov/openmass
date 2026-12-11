@@ -1,5 +1,68 @@
 
 
+## [0.500.0] - December 8, 2026
+
+### Changed
+  - DP-48403: Upgrade to Drupal 11.4.x.
+  - DP-48403: Upgrade entity_hierarchy to 5.0.0-rc2 for Drupal 11.4 database fetch compatibility.
+  - DP-48403: Upgrade field_tokens from 2.0.0-rc3 to 2.0.0, which includes the Drupal 11.4 EntityType constraint fix and the config-entity field definition guard.
+  - DP-48403: Switch CKEditor fullscreen to Drupal core's plugin and keep the ckeditor5_fullscreen package installed until that uninstall has been deployed.
+  - DP-48403: Boot the front controller through Symfony Runtime while still using ProdNoRedirectDrupalKernel.
+  - DP-48403: Keep CI cache-tag debug headers working when the front controller uses Symfony Runtime.
+  - DP-49619: Updated Mayflower to use @massds/mds-tokens to 3.0.0-beta.1 and @massds/mds-styles to 2.0.0-beta.1. Components that have been updated to new names are - Brand Banner, Google Translate, Brand Banner, Google Translate, State Banner, Header Hamburger, Modal, Utility Nav. https://github.com/massgov/mayflower/pull/2100#issuecomment-7146280408
+  - DP-49653: Moved the Akamai API URL to an environment variable.
+  
+### Fixed
+  - DP-48403: Align mass_serializer ContentEntityNormalizer subclasses with Drupal 11.4 array return types.
+  - DP-48403: Retarget the field_tokens formatted-render Fiber fallback for 2.0.0.
+  - DP-48403: Retarget the AccessPolicyProcessor Fiber fallback so a failed Fiber start calculates permissions inline without switching the account or writing cache.
+  - DP-48403: Fix bulk file replace ExistingSite tests to reload file entities after web-process URI updates.
+  - DP-48403: Re-roll the production moderation state-change action patch onto Drupal 11.4 and make access() accept a nullable account for PHP 8.4.
+  - DP-48403: Deny web access to package-lock.json and replace deprecated Views, region-list, and image-style helpers.
+  - DP-48403: Merge Drupal 11.4 robots.txt asset and path rules into the customized robots.txt without dropping Mass.gov crawler rules.
+  - DP-48403: Export the configuration changed by the Drupal 11.4 updates (asset compression setting, removed field.settings).
+  - DP-48403: Keep the admin page template on node tabs of microsite content (revisions, usage, feedback) so the front-end banner no longer shows there unstyled.
+  - DP-48403: Show an empty feedback list instead of an error page when the feedback API host cannot be reached.
+  - DP-48403: Keep embed dialogs opened from the fullscreen text editor above the editor.
+  - DP-48403: Remove admin CSS that only applied to the replaced ckeditor5_fullscreen plugin.
+  - DP-49629: Pinned Node 24 in CircleCI to fix build job failures.
+  - DP-49681: Patched cache_metrics to resolve the current user lazily, so drush updatedb no longer rebuilds the router without entity routes and pages stop returning 404 during deployments.
+  
+### Security
+  - DP-48403: Update Drupal core to 11.4.14 (SA-CORE-2026-017, SA-CORE-2026-018, SA-CORE-2026-019). The batch query-string patch is now in core, so it is no longer applied separately.
+  - DP-49639: Raised the required PHP versions to 8.3.37, 8.4.28 and 8.5.13 and the DDEV minimum to 8.4.28.
+  - DP-49730: Updated OpenID Connect, Allowed Formats, and dependencies. Backported configurations.
+  
+
+
+## [0.499.2] - November 25, 2026
+
+### Security
+  - DP-49680: Updated Drupal core to 11.3.23. Removed install and update scripts.
+
+
+
+## [0.499.1] - November 20, 2026
+
+### Security
+  - DP-49620: Updated Drupal core to 11.3.22.
+
+
+
+## [0.499.0] - November 17, 2026
+
+### Fixed
+  - DP-45281: A single rich-text callout link uses the 5-column action-finder measure from 911px, with a 20rem floor, instead of the 4-column grid.
+  
+### Added
+  - DP-49277: Add Bengali language to Drupal site.
+  - DP-49277: Add Bengali to the Google Translate language menu.
+  
+### Security
+  - DP-49404: Updated Node.js to v24.22.1.
+  
+
+
 ## [0.498.0] - November 3, 2026
 
 ### Changed

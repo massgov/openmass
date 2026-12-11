@@ -4,13 +4,13 @@ namespace Drupal\Tests\mass_hierarchy\ExistingSiteJavascript;
 
 use Drupal\user\Entity\User;
 use Drupal\taxonomy\Entity\Term;
-use MassGov\Dtt\MassExistingSiteSelenium2DriverTestBase;
+use weitzman\DrupalTestTraits\ExistingSiteSelenium2DriverTestBase;
 use weitzman\DrupalTestTraits\ScreenShotTrait;
 
 /**
  * Tests move children action in the change_parents views.
  */
-class ChangeParentViewTest extends MassExistingSiteSelenium2DriverTestBase {
+class ChangeParentViewTest extends ExistingSiteSelenium2DriverTestBase {
 
   /**
    * Organization page whose Permission Group the test users belong to.

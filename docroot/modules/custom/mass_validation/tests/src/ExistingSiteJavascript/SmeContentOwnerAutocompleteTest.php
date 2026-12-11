@@ -6,7 +6,7 @@ use Drupal\mass_content_moderation\MassModeration;
 use Drupal\node\NodeInterface;
 use Drupal\taxonomy\Entity\Vocabulary;
 use Drupal\taxonomy\TermInterface;
-use MassGov\Dtt\MassExistingSiteSelenium2DriverTestBase;
+use weitzman\DrupalTestTraits\ExistingSiteSelenium2DriverTestBase;
 
 /**
  * Tests entering SME / content owners in a real browser.
@@ -16,7 +16,7 @@ use MassGov\Dtt\MassExistingSiteSelenium2DriverTestBase;
  * refuse every new owner, so these tests go through the widget the way an
  * author does: typing, picking a suggestion, saving.
  */
-class SmeContentOwnerAutocompleteTest extends MassExistingSiteSelenium2DriverTestBase {
+class SmeContentOwnerAutocompleteTest extends ExistingSiteSelenium2DriverTestBase {
 
   private const INPUT = 'input[name="field_sme_content_owner[0][target_id]"]';
 

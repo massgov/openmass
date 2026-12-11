@@ -317,6 +317,13 @@ function mass_microsites_theme_suggestions_page_alter(array &$suggestions, array
     return;
   }
 
+  // The microsite page templates are front-end pages. Node tabs rendered in
+  // the admin theme (revisions, usage, feedback) must keep the admin page
+  // template, otherwise the front-end markup shows up there unstyled.
+  if (\Drupal::theme()->getActiveTheme()->getName() === \Drupal::config('system.theme')->get('admin')) {
+    return;
+  }
+
   $node = _mass_microsites_get_node();
 
   if ($node && _mass_microsites_get_microsite()) {
