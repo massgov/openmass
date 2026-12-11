@@ -2,12 +2,12 @@
 
 namespace Drupal\Tests\mass_content\ExistingSiteJavascript;
 
-use MassGov\Dtt\MassExistingSiteSelenium2DriverTestBase;
+use weitzman\DrupalTestTraits\ExistingSiteSelenium2DriverTestBase;
 
 /**
  * Tests the visibility of the suggested pages block on a guide page.
  */
-class GuideSuggestedPagesVisibilityTest extends MassExistingSiteSelenium2DriverTestBase {
+class GuideSuggestedPagesVisibilityTest extends ExistingSiteSelenium2DriverTestBase {
 
   /**
    * Tests the visibility of the suggested pages block based on related guides.
