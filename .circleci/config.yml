@@ -283,8 +283,9 @@ jobs:
       - run: vendor/bin/twig-cs-fixer --level=notice lint docroot/themes/custom docroot/modules/custom --no-interaction
 
   # Chromium readiness tests for the Backstop capture scripts in
-  # backstop/scripts. They run Chromium against local servers only and need
-  # docroot/core and the Node packages from the build workspace.
+  # backstop/scripts, and the tests of the pull request summary. They run
+  # Chromium against local servers only and need docroot/core and the Node
+  # packages from the build workspace.
   test_backstop_scripts:
     working_directory: /tmp/code
     docker:
@@ -308,7 +309,7 @@ jobs:
             - ~/.cache/ms-playwright
       - run:
           name: Backstop readiness tests
-          command: mkdir -p /tmp/results && node --test --test-reporter=spec --test-reporter=junit --test-reporter-destination=stdout --test-reporter-destination=/tmp/results/backstop-scripts.xml backstop/scripts/readiness.test.js
+          command: mkdir -p /tmp/results && node --test --test-reporter=spec --test-reporter=junit --test-reporter-destination=stdout --test-reporter-destination=/tmp/results/backstop-scripts.xml backstop/scripts/readiness.test.js backstop/scripts/pr-summary.test.js
       - store_test_results:
           path: /tmp/results
       - store_artifacts:
@@ -677,6 +678,19 @@ jobs:
           path: backstop/report
       - store_artifacts:
           path: backstop
+      # After store_artifacts, so the links in the summary already work. The
+      # script never fails; the echo covers a missing checkout.
+      - run:
+          name: Post Backstop summary to the pull request
+          when: always
+          command: |
+            node backstop/scripts/pr-summary.js \
+              --reference="<< parameters.reference >>" \
+              --target="<< parameters.target >>" \
+              --list="<< parameters.list >>" \
+              --viewport="<< parameters.viewport >>" \
+              --force-reference="<< parameters.force-reference >>" \
+              || echo "The Backstop summary step failed; the job result is unchanged."
 
   # If you make changes to this job, consider pushing to a tag that's not 'latest'.
   # That way, your in-progress work does not interfere with build happening in the
