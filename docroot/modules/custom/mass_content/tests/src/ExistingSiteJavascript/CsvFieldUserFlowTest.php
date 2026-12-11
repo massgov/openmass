@@ -4,12 +4,12 @@ namespace Drupal\Tests\mass_content\ExistingSiteJavascript;
 
 use Drupal\file\Entity\File;
 use Drupal\paragraphs\Entity\Paragraph;
-use MassGov\Dtt\MassExistingSiteSelenium2DriverTestBase;
+use weitzman\DrupalTestTraits\ExistingSiteSelenium2DriverTestBase;
 
 /**
  * Tests csv_field real content flow with org pages.
  */
-class CsvFieldUserFlowTest extends MassExistingSiteSelenium2DriverTestBase {
+class CsvFieldUserFlowTest extends ExistingSiteSelenium2DriverTestBase {
 
   /**
    * Creates an administrator user.
@@ -56,6 +56,22 @@ class CsvFieldUserFlowTest extends MassExistingSiteSelenium2DriverTestBase {
       'Lambda Office,Consumer Affairs,https://www.mass.gov/lambda',
       'Unique Agency,Digital Service,https://www.mass.gov/unique',
     ];
+    return $this->createCsvFile($name, implode("\n", $rows) . "\n");
+  }
+
+  /**
+   * Creates a CSV with many rows for page-length pagination testing.
+   */
+  private function createPaginatedCsvFile(string $name, int $row_count): File {
+    $rows = ['Name,Department,Website'];
+    for ($i = 1; $i <= $row_count; $i++) {
+      $rows[] = sprintf(
+        'Agency %03d,Department %d,https://www.mass.gov/agency-%d',
+        $i,
+        $i % 10,
+        $i
+      );
+    }
     return $this->createCsvFile($name, implode("\n", $rows) . "\n");
   }
 
@@ -165,7 +181,10 @@ class CsvFieldUserFlowTest extends MassExistingSiteSelenium2DriverTestBase {
    */
   private function waitForCsvTableReady(bool $expect_initial_rows = TRUE, string $initial_row_text = 'Alpha Office'): void {
     $this->waitForCsvTables();
-    $this->assertSession()->waitForElement('css', 'button.csv-field-search-submit', 30);
+    $this->assertNotNull(
+      $this->assertSession()->waitForElementVisible('css', 'button.csv-field-search-submit'),
+      'The CSV table Search button is visible.',
+    );
 
     if (!$expect_initial_rows) {
       return;
@@ -284,7 +303,7 @@ class CsvFieldUserFlowTest extends MassExistingSiteSelenium2DriverTestBase {
    * Counts visible body rows in the first rendered CSV DataTable.
    */
   private function countVisibleCsvTableBodyRows(): int {
-    return count($this->getSession()->getPage()->findAll('css', 'table.dataTable.display tbody tr, table.dataTable tbody tr'));
+    return count($this->getSession()->getPage()->findAll('css', 'table.dataTable tbody tr:not(.child)'));
   }
 
   /**
@@ -534,6 +553,50 @@ JS
   }
 
   /**
+   * Ensures end users can choose 50 and 100 rows per page from the dropdown.
+   */
+  public function testCsvFlowPublicPageLengthFiftyAndHundredOptions(): void {
+    $this->drupalLogin($this->createAdminUser());
+
+    $file = $this->createPaginatedCsvFile('csv-page-length-public.csv', 120);
+    $csv_table = $this->createCsvTableParagraph($file, [
+      'searching' => 0,
+      'pageLength' => 5,
+      'lengthChange' => 1,
+      'responsive' => 'childRow',
+      'download' => 0,
+      'urls' => [
+        'autolink' => 0,
+      ],
+    ], 'CSV Page Length Public');
+    $section = $this->createSectionParagraph($csv_table);
+    $node = $this->createOrgPageWithCsvTable($section, 'CSV Flow Public Page Length Options');
+
+    $this->drupalGet('node/' . $node->id());
+
+    $assert = $this->assertSession();
+    $this->waitForCsvTables();
+    $this->waitForCsvTableRowText('Agency 001');
+    $this->assertSame(5, $this->countVisibleCsvTableBodyRows());
+
+    $length_select = $assert->elementExists('css', '.dataTables_length select, .dt-length select');
+    $length_select->selectOption('15');
+    $this->waitForCsvTableRowText('Agency 015');
+    $this->assertSame(15, $this->countVisibleCsvTableBodyRows());
+    $this->assertFalse($this->csvTableBodyContainsText('Agency 016'));
+
+    $length_select->selectOption('50');
+    $this->waitForCsvTableRowText('Agency 050');
+    $this->assertSame(50, $this->countVisibleCsvTableBodyRows());
+    $this->assertFalse($this->csvTableBodyContainsText('Agency 051'));
+
+    $length_select->selectOption('100');
+    $this->waitForCsvTableRowText('Agency 100');
+    $this->assertSame(100, $this->countVisibleCsvTableBodyRows());
+    $this->assertFalse($this->csvTableBodyContainsText('Agency 101'));
+  }
+
+  /**
    * Ensures hide-until-search behavior works for end users.
    */
   public function testCsvFlowHideUntilSearchInteraction(): void {
@@ -593,11 +656,19 @@ JS
     $section = $this->createSectionParagraph($csv_table);
     $node = $this->createOrgPageWithCsvTable($section, 'CSV Flow Mobile Controls');
 
+    // Let DataTables initialize at the narrow width. It measures responsive
+    // columns during initialization, which can race a resize after navigation.
+    $session = $this->getSession();
+    $session->resizeWindow(390, 844, 'current');
+    $this->assertTrue(
+      $session->wait(10000, 'window.matchMedia("(max-width: 767px)").matches'),
+      'The browser is at a narrow viewport.',
+    );
     $this->drupalGet('node/' . $node->id());
-    $this->getSession()->resizeWindow(390, 844, 'current');
     $this->waitForCsvTableReady(FALSE);
     $this->assertCsvTableSearchControlPresent();
     $this->waitForCsvTableLengthControlVisible(FALSE);
+    $this->assertFalse($this->csvTableBodyContainsText('Alpha Office'), 'CSV rows are hidden before searching.');
 
     $this->searchCsvTable('Unique Agency');
     $this->assertSession()->pageTextContains('Unique Agency');
@@ -1064,7 +1135,9 @@ JS
   }
 
   /**
-   * Page length is limited to 5, 10, or 15; legacy values normalize to 15.
+   * Initial page length is limited to 5, 10, or 15.
+   *
+   * The dropdown also includes 50 and 100. Legacy values normalize to 15.
    */
   public function testCsvA11yPageLengthOptionsAndNormalization(): void {
     $this->drupalLogin($this->createAdminUser());
@@ -1081,7 +1154,8 @@ JS
 
     $settings = $this->getCsvTableSettingsWrapper()->getAttribute('data-settings');
     $this->assertStringContainsString('"pageLength":15', $settings);
-    $this->assertSame([5, 10, 15], $this->getPageLengthOptionValues());
+    $this->assertStringContainsString('"lengthMenu":[5,10,15,50,100]', $settings);
+    $this->assertSame([5, 10, 15, 50, 100], $this->getPageLengthOptionValues());
   }
 
   /**
