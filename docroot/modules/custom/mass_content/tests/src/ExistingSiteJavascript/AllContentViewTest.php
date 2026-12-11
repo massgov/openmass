@@ -271,7 +271,6 @@ class AllContentViewTest extends ExistingSiteSelenium2DriverTestBase {
       $this->view->pressButton('Reset');
       $this->waitForViewResults();
     }
-    $this->refreshView();
     $this->view->pressButton('Apply');
     $this->waitForViewResults();
   }
