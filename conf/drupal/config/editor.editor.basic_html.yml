@@ -15,6 +15,7 @@ settings:
       - italic
       - superscript
       - subscript
+      - textPartLanguage
       - '|'
       - link
       - mediaEntityDownload
@@ -93,6 +94,8 @@ settings:
         - heading4
         - heading5
         - heading6
+    ckeditor5_language:
+      language_list: site_configured
     ckeditor5_list:
       properties:
         reversed: false
@@ -138,15 +141,15 @@ settings:
           search: '<\/font>'
           replace: ''
         -
-          enabled: false
+          enabled: true
           weight: -3
-          search: '<span[^>]*>'
-          replace: ''
+          search: '<span\b(?![^>]*\s(?:lang|dir)=)[^>]*>((?:(?!<\/?span\b).)*?)<\/span>'
+          replace: $1
         -
-          enabled: false
+          enabled: true
           weight: -2
-          search: '<\/span>'
-          replace: ''
+          search: '<span\b(?![^>]*\s(?:lang|dir)=)[^>]*>((?:(?!<\/?span\b).)*?)<\/span>'
+          replace: $1
         -
           enabled: true
           weight: -1
