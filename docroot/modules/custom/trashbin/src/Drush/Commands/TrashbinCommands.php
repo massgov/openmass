@@ -1,10 +1,15 @@
 <?php
 
+declare(strict_types=1);
+
 namespace Drupal\trashbin\Drush\Commands;
 
 use Drupal\Component\Datetime\TimeInterface;
 use Drupal\Core\Entity\EntityTypeManagerInterface;
+use Drupal\trashbin\StalePurgeCandidateException;
 use Drupal\trashbin\TrashbinPurgeCandidateQuery;
+use Drupal\trashbin\TrashbinPurgeRedirects;
+use Drupal\trashbin\UnsafePurgeRedirectException;
 use Drush\Attributes as CLI;
 use Drush\Commands\AutowireTrait;
 use Drush\Commands\DrushCommands;
@@ -27,6 +32,7 @@ final class TrashbinCommands extends DrushCommands {
     private EntityTypeManagerInterface $etm,
     private TimeInterface $time,
     private TrashbinPurgeCandidateQuery $purgeCandidateQuery,
+    private TrashbinPurgeRedirects $purgeRedirects,
   ) {
     parent::__construct();
   }
@@ -117,7 +123,42 @@ final class TrashbinCommands extends DrushCommands {
           continue;
         }
 
+        $redirect_plan = $this->purgeRedirects->prepare($entity);
+        if ($redirect_plan['updates'] || $redirect_plan['create'] || $redirect_plan['preserve']) {
+          $this->logger()->notice('ID={id}: {updates} redirect destinations, {create} URL bridges, and {preserve} original redirects to preserve{simulation}.', [
+            'id' => $id,
+            'updates' => count($redirect_plan['updates']),
+            'create' => count($redirect_plan['create']),
+            'preserve' => count($redirect_plan['preserve']),
+            'simulation' => $this->getConfig()->simulate() ? ' (simulation)' : '',
+          ]);
+        }
+        foreach ($redirect_plan['warnings'] as $warning) {
+          $this->logger()->warning('ID={id}: {reason}{simulation}', [
+            'id' => $id,
+            'reason' => $warning,
+            'simulation' => $this->getConfig()->simulate() ? ' (simulation)' : '',
+          ]);
+        }
         if ($this->getConfig()->simulate()) {
+          foreach (['updates' => 'retarget', 'preserve' => 'retain'] as $section => $action) {
+            foreach ($redirect_plan[$section] as $rid => $values) {
+              $original = $redirect_plan['originals'][$rid];
+              $destination = $section === 'updates' ? $values : $original['destination'];
+              $this->logger()->notice('Would {action} redirect ID={rid}: {source} -> {destination}', [
+                'action' => $action,
+                'rid' => $rid,
+                'source' => $original['source']['path'],
+                'destination' => $destination['uri'],
+              ]);
+            }
+          }
+          foreach ($redirect_plan['create'] as $values) {
+            $this->logger()->notice('Would create URL bridge: {source} -> {destination}', [
+              'source' => $values['redirect_source']['path'],
+              'destination' => $values['redirect_redirect']['uri'],
+            ]);
+          }
           $this->logger()->notice('Simulated delete of "{title}". ID={id}, {url}', [
             'title' => $entity->label(),
             'id' => $entity->id(),
@@ -128,20 +169,34 @@ final class TrashbinCommands extends DrushCommands {
           continue;
         }
 
-        $entity->delete();
+        $this->purgeRedirects->delete($entity, $redirect_plan, $cutoff);
         $deleted++;
         $this->logger()->notice('Deleted "{title}". ID={id}', [
           'title' => $entity->label(),
           'id' => $entity->id(),
         ]);
       }
+      catch (StalePurgeCandidateException $e) {
+        $this->logger()->notice('Skipping ID={id}. {reason}', [
+          'id' => $id,
+          'reason' => $e->getMessage(),
+        ]);
+        $skipped++;
+      }
+      catch (UnsafePurgeRedirectException $e) {
+        $this->logger()->warning('Skipping ID={id} to preserve its redirects. {reason}', [
+          'id' => $id,
+          'reason' => $e->getMessage(),
+        ]);
+        $skipped++;
+        $storage->resetCache([$id]);
+      }
       catch (\Exception $e) {
         // One entity failing must not abort the batch: with deterministic
         // oldest-first ordering it would wedge the purge at the same spot
-        // on every run. \Error is deliberately NOT caught: core storage
-        // only rolls its delete transaction back for \Exception, so an
-        // \Error must abort the run rather than continue on top of an
-        // abnormally unwound transaction.
+        // on every run. The redirect service rolls its transaction back for
+        // any throwable; engine errors still abort the command rather than
+        // continuing with potentially inconsistent in-memory entity state.
         $failed++;
         $previous = $e->getPrevious();
         $this->logger()->error('Failed to purge entity ID={id}: {class}: {message}', [

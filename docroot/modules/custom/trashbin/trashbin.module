@@ -7,6 +7,8 @@
 
 use Drupal\Core\Database\Query\AlterableInterface;
 use Drupal\Core\Entity\EntityInterface;
+use Drupal\redirect\Entity\Redirect;
+use Drupal\trashbin\TrashbinPurgeRedirectGuard;
 
 /**
  * Implements hook_form_BASE_FORM_ID_alter().
@@ -56,4 +58,11 @@ function trashbin_query_entity_reference_alter(AlterableInterface $query) {
     $query->leftJoin('content_moderation_state_field_data', 'cm', "base_table.nid=cm.content_entity_id and base_table.vid=cm.content_entity_revision_id and cm.content_entity_type_id='node'");
     $query->condition('cm.moderation_state', 'trash', '!=');
   }
+}
+
+/**
+ * Implements hook_ENTITY_TYPE_predelete() for redirects.
+ */
+function trashbin_redirect_predelete(Redirect $redirect): void {
+  Drupal::service(TrashbinPurgeRedirectGuard::class)->assertPlanned($redirect);
 }
