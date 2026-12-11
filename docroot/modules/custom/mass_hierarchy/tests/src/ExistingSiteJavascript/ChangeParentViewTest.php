@@ -4,6 +4,7 @@ namespace Drupal\Tests\mass_hierarchy\ExistingSiteJavascript;
 
 use Drupal\user\Entity\User;
 use Drupal\taxonomy\Entity\Term;
+use WebDriver\Exception\StaleElementReference;
 use weitzman\DrupalTestTraits\ExistingSiteSelenium2DriverTestBase;
 use weitzman\DrupalTestTraits\ScreenShotTrait;
 
@@ -204,34 +205,58 @@ class ChangeParentViewTest extends ExistingSiteSelenium2DriverTestBase {
     $button = $this->getCurrentPage()->findButton('Change parent');
     $this->assertNotNull($button, 'The "Change parent" button was not found.');
     $button->click();
+    // The bulk configuration form arrives after the click. Current Chrome
+    // returns from the click before "New parent" is in the document.
+    $this->assertNotNull($this->assertSession()->waitForField('New parent'));
 
     // Select a wrong parent (incompatible bundle).
-    $this->getCurrentPage()->fillField('New parent', $parent3Node->label());
+    // "Title (nid)" is the value entity autocomplete submits. A bare title
+    // waits on the suggestion request, and current Chrome submits the form
+    // before that request finishes.
+    $this->getCurrentPage()->fillField('New parent', $parent3Node->label() . ' (' . $parent3Node->id() . ')');
     $this->getCurrentPage()->pressButton('Change parent');
-    $this->assertSession()->pageTextContains('1 error has been found');
+    // The bulk form is replaced by AJAX. Reading the page immediately uses
+    // the old document, which current Chrome reports as a stale element.
+    $this->assertTrue($this->assertSession()->waitForText('1 error has been found'));
+    $this->assertNotNull($this->assertSession()->waitForField('New parent'));
 
     // Select a wrong parent (descendant).
-    $this->getCurrentPage()->fillField('New parent', $childOfChild1Node->label());
+    $this->getCurrentPage()->fillField('New parent', $childOfChild1Node->label() . ' (' . $childOfChild1Node->id() . ')');
     $this->getCurrentPage()->pressButton('Change parent');
-    $this->assertSession()->pageTextContains('The new parent is a descendant of');
+    $this->assertTrue($this->assertSession()->waitForText('The new parent is a descendant of'));
+    $this->assertNotNull($this->assertSession()->waitForField('New parent'));
 
     // Select a correct parent.
-    $this->getCurrentPage()->fillField('New parent', $parent2Node->label());
+    $this->getCurrentPage()->fillField('New parent', $parent2Node->label() . ' (' . $parent2Node->id() . ')');
 
     // Wait for the bulk operations to happen.
     $button = $this->getCurrentPage()->findButton('Change parent');
     $this->assertNotNull($button, 'The "Change parent" button was not found.');
     $button->click();
-    $this->getSession()->wait(3000);
+    $this->assertTrue($this->assertSession()->waitForText("Updated parent for {$child1['title']}"));
+    $this->assertTrue($this->assertSession()->waitForText("Updated parent for {$child2['title']}"));
     $this->htmlOutput();
-    // Check done message.
-    $this->assertSession()->pageTextContains("Updated parent for {$child1['title']}");
-    $this->assertSession()->pageTextContains("Updated parent for {$child2['title']}");
 
-    // Reload and ensure it has no children.
-    $this->getSession()->reload();
-    $this->assertSession()->pageTextNotContains($child1['title']);
-    $this->assertSession()->pageTextNotContains($child2['title']);
+    // Wait for a new document before checking the original parent's page.
+    $session = $this->getSession();
+    $time_origin = $session->evaluateScript('return performance.timeOrigin;');
+    $session->reload();
+    $this->assertTrue($session->wait(
+      15000,
+      'performance.timeOrigin !== ' . json_encode($time_origin, JSON_THROW_ON_ERROR)
+        . ' && document.readyState === "complete"',
+    ), 'The move-children page should finish reloading.');
+    $text = $session->getPage()->waitFor(15, function ($page) {
+      try {
+        return $page->getText();
+      }
+      catch (StaleElementReference) {
+        return FALSE;
+      }
+    });
+    $this->assertIsString($text, 'The move-children page should be readable after reload.');
+    $this->assertStringNotContainsString($child1['title'], $text);
+    $this->assertStringNotContainsString($child2['title'], $text);
 
     // Check children on new parent.
     $this->drupalGet('node/' . $parent2Node->id() . '/move-children');
@@ -284,13 +309,21 @@ class ChangeParentViewTest extends ExistingSiteSelenium2DriverTestBase {
     $this->drupalGet('node/' . $parent1Node->id() . '/move-children');
     $this->assertSession()->pageTextContains($child1['title']);
     $this->getCurrentPage()->find('css', '.vbo-table .select-all input')->check();
-    $this->getSession()->wait(2000);
-    $this->getCurrentPage()->pressButton('Change parent');
+    $this->getSession()->wait(3000);
+    $button = $this->getCurrentPage()->findButton('Change parent');
+    $this->assertNotNull($button, 'The "Change parent" button was not found.');
+    $button->click();
+    $this->assertNotNull($this->assertSession()->waitForField('New parent'));
 
     // Bulk updating to the new parent (second parent).
-    $this->getCurrentPage()->fillField('New parent', $parent2Node->label());
-    $this->getCurrentPage()->pressButton('Change parent');
-    $this->getSession()->wait(2000);
+    // "Title (nid)" is the value entity autocomplete submits. A bare title
+    // waits on the suggestion request, and current Chrome submits the form
+    // before that request finishes.
+    $this->getCurrentPage()->fillField('New parent', $parent2Node->label() . ' (' . $parent2Node->id() . ')');
+    $button = $this->getCurrentPage()->findButton('Change parent');
+    $this->assertNotNull($button, 'The "Change parent" button was not found.');
+    $button->click();
+    $this->assertTrue($this->assertSession()->waitForText("Updated parent for {$child1['title']}"));
 
     /** @var \Drupal\Node\NodeStorage */
     $node_storage = \Drupal::entityTypeManager()->getStorage('node');
