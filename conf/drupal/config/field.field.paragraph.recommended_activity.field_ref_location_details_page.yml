@@ -4,6 +4,7 @@ status: true
 dependencies:
   config:
     - field.storage.paragraph.field_ref_location_details_page
+    - node.type.info_details
     - node.type.location_details
     - paragraphs.paragraphs_type.recommended_activity
 id: paragraph.recommended_activity.field_ref_location_details_page
@@ -11,7 +12,7 @@ field_name: field_ref_location_details_page
 entity_type: paragraph
 bundle: recommended_activity
 label: 'Details Page'
-description: ''
+description: 'Use an Information Details page for new links whenever possible.'
 required: false
 translatable: false
 default_value: {  }
@@ -20,6 +21,7 @@ settings:
   handler: 'default:node'
   handler_settings:
     target_bundles:
+      info_details: info_details
       location_details: location_details
     sort:
       field: _none
