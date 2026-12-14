@@ -5,6 +5,7 @@ dependencies:
   config:
     - field.field.taxonomy_term.collections.field_additional_no_items_found
     - field.field.taxonomy_term.collections.field_additional_search_keywords
+    - field.field.taxonomy_term.collections.field_all_collection_breadcrumb
     - field.field.taxonomy_term.collections.field_collection_logo
     - field.field.taxonomy_term.collections.field_collection_overview
     - field.field.taxonomy_term.collections.field_content_organization
@@ -82,6 +83,7 @@ third_party_settings:
         required_fields: true
     group_hierarchy_and_breadcrumb:
       children:
+        - field_all_collection_breadcrumb
         - field_primary_parent
         - field_organizations
         - field_content_organization
@@ -142,6 +144,14 @@ content:
         maxlength_js_label: 'Content limited to @limit characters, remaining: <strong>@remaining</strong>'
         maxlength_js_enforce: true
         maxlength_js_truncate_html: true
+  field_all_collection_breadcrumb:
+    type: string_textfield
+    weight: 6
+    region: content
+    settings:
+      size: 60
+      placeholder: ''
+    third_party_settings: {  }
   field_collection_logo:
     type: image_image
     weight: 21

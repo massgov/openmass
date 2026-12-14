@@ -372,9 +372,21 @@ class MassOrgAccessTest extends MassExistingSiteBase {
       'field_organizations' => [['target_id' => $this->orgPageB->id()]],
     ]);
     $form = $this->buildCollectionTermForm($term, $collection_administrator);
-    foreach (['name', 'field_url_name', 'relations', 'status'] as $element) {
+    foreach (['name', 'field_url_name', 'field_all_collection_breadcrumb', 'relations', 'status'] as $element) {
       $this->assertArrayHasKey($element, $form);
       $this->assertTrue($form[$element]['#access'] ?? TRUE, sprintf('%s must stay editable for Collection Administrators.', $element));
+    }
+
+    $breadcrumb = $term->get('field_all_collection_breadcrumb');
+    $this->assertTrue($breadcrumb->access('view', $collection_administrator));
+    $this->assertTrue($breadcrumb->access('edit', $collection_administrator));
+    foreach (['editor', 'author'] as $role) {
+      $user = $this->createUser();
+      $user->addRole($role);
+      $this->assertFalse($breadcrumb->access('view', $user));
+      $this->assertFalse($breadcrumb->access('edit', $user));
+      $form = $this->buildCollectionTermForm($term, $user);
+      $this->assertFalse($form['field_all_collection_breadcrumb']['#access'] ?? FALSE);
     }
 
     // Content Team creates Collections and also has the editor permission.
@@ -385,8 +397,7 @@ class MassOrgAccessTest extends MassExistingSiteBase {
       $this->assertArrayHasKey($element, $form);
       $this->assertTrue($form[$element]['#access'] ?? TRUE, sprintf('%s must stay editable on the add form.', $element));
     }
-    // The overview is shown on top-level Collection pages only, like the
-    // short description, so topic and add forms hide both.
+    // The short description and overview apply to existing top-level terms.
     foreach (['field_short_description', 'field_collection_overview'] as $element) {
       $this->assertFalse($form[$element]['#access'], sprintf('%s must be hidden on the add form.', $element));
     }
@@ -395,7 +406,7 @@ class MassOrgAccessTest extends MassExistingSiteBase {
       'parent' => [['target_id' => $term->id()]],
     ]);
     $form = $this->buildCollectionTermForm($topic, $collection_administrator);
-    foreach (['field_short_description', 'field_collection_overview'] as $element) {
+    foreach (['field_short_description', 'field_collection_overview', 'field_all_collection_breadcrumb'] as $element) {
       $this->assertFalse($form[$element]['#access'], sprintf('%s must be hidden on topic forms.', $element));
     }
   }

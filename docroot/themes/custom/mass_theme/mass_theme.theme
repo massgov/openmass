@@ -7415,7 +7415,10 @@ function mass_theme_preprocess_breadcrumb(&$variables) {
   $breadcrumb = $variables['breadcrumb'];
   $itemListElement = [];
 
-  $variables['current_page'] = end($breadcrumb)['text'];
+  // The last link on a Collection topic page leads to the Collection itself.
+  $variables['current_page'] = \Drupal::routeMatch()->getRouteName() === 'view.collection_topic.page_topic'
+    ? NULL
+    : end($breadcrumb)['text'];
 
   // Remove current page.
   foreach ($breadcrumb as $key => $link) {

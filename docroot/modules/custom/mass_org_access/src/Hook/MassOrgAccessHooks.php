@@ -103,7 +103,7 @@ class MassOrgAccessHooks {
   }
 
   /**
-   * Locks field_user_org to users with `administer users`.
+   * Restricts access to administrator-managed fields.
    *
    * Prevents an editor from self-assigning organizations on
    * `/user/UID/edit`. View access stays neutral so editors can still
@@ -113,6 +113,10 @@ class MassOrgAccessHooks {
    */
   #[Hook('entity_field_access')]
   public function entityFieldAccess(string $operation, FieldDefinitionInterface $field, AccountInterface $account, ?FieldItemListInterface $items = NULL): AccessResultInterface {
+    if ($field->getName() === 'field_all_collection_breadcrumb') {
+      return AccessResult::forbiddenIf(!$account->hasPermission('administer taxonomy') && !$account->hasPermission('edit terms in collections'))
+        ->cachePerPermissions();
+    }
     if ($field->getName() !== 'field_user_org') {
       return AccessResult::neutral();
     }
@@ -317,8 +321,8 @@ class MassOrgAccessHooks {
 
     // Term title and URL name are stable identifiers. Permission Groups are
     // derived on presave from Organization(s), so they are never editor
-    // editable. Other collection fields stay editable unless
-    // mass_content_form_taxonomy_term_collections_form_alter() hides them.
+    // editable. Other collection fields stay editable unless restricted by
+    // field access or hidden by the Collection form alter.
     foreach (['name', 'field_url_name', 'field_content_organization'] as $element) {
       if (isset($form[$element])) {
         $form[$element]['#access'] = FALSE;
