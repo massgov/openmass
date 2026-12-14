@@ -14,6 +14,42 @@ use MassGov\Dtt\MassExistingSiteBase;
  */
 class ServiceCardsTranslationTest extends MassExistingSiteBase {
 
+  /**
+   * Editors can translate inactive service cards regardless of ownership.
+   */
+  public function testEditorCanTranslateInactiveCards(): void {
+    $editor = $this->getUser('mmg_editor');
+    $other = $this->createUser();
+    $this->drupalLogin($editor);
+    foreach ([$editor, $other] as $owner) {
+      $card = $this->getContent();
+      $card->setOwnerId($owner->id());
+      $card->set('field_api_serv_card_link', ['uri' => 'https://example.com/service', 'title' => '']);
+      $card->set('moderation_state', MassModeration::UNPUBLISHED)->save();
+      $this->drupalGet($card->toUrl('drupal:content-translation-overview'));
+      $this->assertSame(200, $this->getSession()->getStatusCode());
+      $url = $card->toUrl('drupal:content-translation-add')
+        ->setRouteParameter('source', 'en')
+        ->setRouteParameter('target', 'es');
+      $this->drupalGet($url);
+      $this->assertSame(200, $this->getSession()->getStatusCode());
+      $page = $this->getSession()->getPage();
+      $page->fillField('title[0][value]', 'Traducción de prueba');
+      $page->pressButton('Save');
+      $this->assertSession()->pageTextNotContains('The website encountered an unexpected error');
+      $this->assertNull($page->find('css', '.messages--error'), $page->getText());
+      $saved = \Drupal::entityTypeManager()->getStorage('node')->loadUnchanged($card->id());
+      $this->assertTrue($saved->hasTranslation('es'));
+      $this->assertFalse($saved->isPublished());
+      $this->assertFalse($saved->getTranslation('es')->isPublished());
+    }
+
+    $this->drupalLogout();
+    $this->assertFalse($saved->access('view', \Drupal::currentUser()));
+    $this->drupalGet('/jsonapi/node/api_service_card/' . $saved->uuid());
+    $this->assertSame(404, $this->getSession()->getStatusCode());
+  }
+
   protected static array $uncacheableDynamicPagePatterns = [
     'admin/.*',
     '/*edit.*',
