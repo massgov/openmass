@@ -2,12 +2,12 @@
 
 namespace Drupal\Tests\mass_search\ExistingSiteJavascript;
 
-use MassGov\Dtt\MassExistingSiteSelenium2DriverTestBase;
+use weitzman\DrupalTestTraits\ExistingSiteSelenium2DriverTestBase;
 
 /**
  * Tests "Search" autosuggestions.
  */
-class MassSearchAutosuggestionTest extends MassExistingSiteSelenium2DriverTestBase {
+class MassSearchAutosuggestionTest extends ExistingSiteSelenium2DriverTestBase {
 
   const SEARCH = 'health';
 

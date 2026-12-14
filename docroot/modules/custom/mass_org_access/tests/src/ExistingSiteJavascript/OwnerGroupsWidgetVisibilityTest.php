@@ -4,7 +4,7 @@ declare(strict_types=1);
 
 namespace Drupal\Tests\mass_org_access\ExistingSiteJavascript;
 
-use MassGov\Dtt\MassExistingSiteSelenium2DriverTestBase;
+use weitzman\DrupalTestTraits\ExistingSiteSelenium2DriverTestBase;
 
 /**
  * Verifies Permission Groups widget visibility per role and bundle.
@@ -18,7 +18,7 @@ use MassGov\Dtt\MassExistingSiteSelenium2DriverTestBase;
  * its value still derives from Organization(s) and saves. So "hidden" means
  * present-but-not-visible, never removed.
  */
-class OwnerGroupsWidgetVisibilityTest extends MassExistingSiteSelenium2DriverTestBase {
+class OwnerGroupsWidgetVisibilityTest extends ExistingSiteSelenium2DriverTestBase {
 
   /**
    * CSS selector for the input the widget submits (stays in the DOM).

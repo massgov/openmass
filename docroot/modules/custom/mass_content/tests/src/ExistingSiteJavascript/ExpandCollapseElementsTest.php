@@ -2,12 +2,12 @@
 
 namespace Drupal\Tests\mass_content\ExistingSiteJavascript;
 
-use MassGov\Dtt\MassExistingSiteSelenium2DriverTestBase;
+use weitzman\DrupalTestTraits\ExistingSiteSelenium2DriverTestBase;
 
 /**
  * Test Expandable/Collapsible elements.
  */
-class ExpandCollapseElementsTest extends MassExistingSiteSelenium2DriverTestBase {
+class ExpandCollapseElementsTest extends ExistingSiteSelenium2DriverTestBase {
 
   /**
    * Tests a single accordion for a given page, located at a CSS selector.

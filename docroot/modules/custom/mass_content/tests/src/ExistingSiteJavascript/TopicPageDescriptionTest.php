@@ -2,12 +2,12 @@
 
 namespace Drupal\Tests\mass_content\ExistingSiteJavascript;
 
-use MassGov\Dtt\MassExistingSiteSelenium2DriverTestBase;
+use weitzman\DrupalTestTraits\ExistingSiteSelenium2DriverTestBase;
 
 /**
  * Topic Page Description visibility tests.
  */
-class TopicPageDescriptionTest extends MassExistingSiteSelenium2DriverTestBase {
+class TopicPageDescriptionTest extends ExistingSiteSelenium2DriverTestBase {
 
   /**
    * Test that short description rendering.

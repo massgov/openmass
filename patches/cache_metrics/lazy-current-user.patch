@@ -1,0 +1,128 @@
+diff --git a/cache_metrics.services.yml b/cache_metrics.services.yml
+index fd408ba..d3c68af 100644
+--- a/cache_metrics.services.yml
++++ b/cache_metrics.services.yml
+@@ -7,11 +7,18 @@ parameters:
+ services:
+   cache_metrics.invalidator:
+     class: Drupal\cache_metrics\CacheMetricsCacheTagsInvalidator
+-    arguments: ['@logger.factory', '@request_stack', '@current_user', '%cache_metrics.invalidations%']
++    arguments: ['@logger.factory', '@request_stack', !service_closure '@current_user', '%cache_metrics.invalidations%']
+     tags:
+       - { name: cache_tags_invalidator }
+   cache_metrics.cache_factory:
+     class: Drupal\cache_metrics\CacheFactoryWrapper
+     public: false
+     decorates: cache_factory
+-    arguments: ['@cache_metrics.cache_factory.inner', '@current_user', '@request_stack', '%cache_metrics.bins.blacklist%']
++    arguments:
++      - '@cache_metrics.cache_factory.inner'
++      # A closure, so that building the factory does not instantiate the
++      # current user (and with it the event dispatcher) while the container is
++      # still being compiled.
++      - !service_closure '@current_user'
++      - '@request_stack'
++      - '%cache_metrics.bins.blacklist%'
+diff --git a/src/CacheBackendWrapper.php b/src/CacheBackendWrapper.php
+index acc8dbd..b8c087b 100644
+--- a/src/CacheBackendWrapper.php
++++ b/src/CacheBackendWrapper.php
+@@ -5,7 +5,6 @@ namespace Drupal\cache_metrics;
+ use Drupal\Core\Cache\Cache;
+ use Drupal\Core\Cache\CacheBackendInterface;
+ use Drupal\Core\Cache\CacheTagsInvalidatorInterface;
+-use Drupal\Core\Session\AccountProxyInterface;
+ use Symfony\Component\HttpFoundation\RequestStack;
+ 
+ /**
+@@ -41,7 +40,7 @@ class CacheBackendWrapper implements CacheBackendInterface, CacheTagsInvalidator
+   /**
+    * Account Interface.
+    *
+-   * @var \Drupal\Core\Session\AccountProxyInterface
++   * @var \Closure
+    */
+   protected $currentUser;
+ 
+@@ -52,12 +51,12 @@ class CacheBackendWrapper implements CacheBackendInterface, CacheTagsInvalidator
+    *   The wrapped cache backend.
+    * @param string $bin
+    *   The name of the wrapped cache bin.
+-   * @param \Drupal\Core\Session\AccountProxyInterface $currentUser
+-   *   The current user service.
++   * @param \Closure $currentUser
++   *   Returns the current user service; resolved only when an event is recorded.
+    * @param \Symfony\Component\HttpFoundation\RequestStack $requestStack
+    *   The request stack service.
+    */
+-  public function __construct(CacheBackendInterface $cacheBackend, $bin, AccountProxyInterface $currentUser, RequestStack $requestStack) {
++  public function __construct(CacheBackendInterface $cacheBackend, $bin, \Closure $currentUser, RequestStack $requestStack) {
+     $this->cacheBackend = $cacheBackend;
+     $this->bin = $bin;
+     $this->currentUser = $currentUser;
+@@ -205,7 +204,7 @@ class CacheBackendWrapper implements CacheBackendInterface, CacheTagsInvalidator
+       'request_id' => getenv('HTTP_X_REQUEST_ID'),
+       // A Cloudflare header.
+       'cf_ray' => $request ? $request->headers->get('CF-RAY') : NULL,
+-      'username' => $this->currentUser->getAccountName(),
++      'username' => ($this->currentUser)()->getAccountName(),
+     ];
+     return $attributes;
+   }
+diff --git a/src/CacheFactoryWrapper.php b/src/CacheFactoryWrapper.php
+index de2fcf9..c0e53b1 100644
+--- a/src/CacheFactoryWrapper.php
++++ b/src/CacheFactoryWrapper.php
+@@ -3,7 +3,6 @@
+ namespace Drupal\cache_metrics;
+ 
+ use Drupal\Core\Cache\CacheFactoryInterface;
+-use Drupal\Core\Session\AccountProxyInterface;
+ use Symfony\Component\HttpFoundation\RequestStack;
+ 
+ /**
+@@ -22,7 +21,7 @@ class CacheFactoryWrapper implements CacheFactoryInterface {
+ 
+   public function __construct(
+     protected CacheFactoryInterface $cacheFactory,
+-    protected AccountProxyInterface $currentUser,
++    protected \Closure $currentUser,
+     protected RequestStack $requestStack,
+     protected array $blacklist,
+   ) {}
+diff --git a/src/CacheMetricsCacheTagsInvalidator.php b/src/CacheMetricsCacheTagsInvalidator.php
+index a70123f..88a343e 100644
+--- a/src/CacheMetricsCacheTagsInvalidator.php
++++ b/src/CacheMetricsCacheTagsInvalidator.php
+@@ -5,7 +5,6 @@ namespace Drupal\cache_metrics;
+ use Drupal\Core\Cache\CacheTagsInvalidatorInterface;
+ use Drupal\Core\Database\DatabaseExceptionWrapper;
+ use Drupal\Core\Logger\LoggerChannelFactoryInterface;
+-use Drupal\Core\Session\AccountProxyInterface;
+ use Symfony\Component\HttpFoundation\RequestStack;
+ 
+ /**
+@@ -58,12 +57,12 @@ class CacheMetricsCacheTagsInvalidator implements CacheTagsInvalidatorInterface
+    *   A logger factory.
+    * @param \Symfony\Component\HttpFoundation\RequestStack $requestStack
+    *   Request stack service.
+-   * @param \Drupal\Core\Session\AccountProxyInterface $currentUser
++   * @param \Closure $currentUser
+    *   Current user Details.
+    * @param bool $isEnabled
+    *   Boolean value.
+    */
+-  public function __construct(LoggerChannelFactoryInterface $loggerChannelFactory, RequestStack $requestStack, AccountProxyInterface $currentUser, bool $isEnabled) {
++  public function __construct(LoggerChannelFactoryInterface $loggerChannelFactory, RequestStack $requestStack, \Closure $currentUser, bool $isEnabled) {
+     $this->logger = $loggerChannelFactory->get('cache_metrics');
+     $this->isEnabled = $isEnabled;
+     $this->requestStack = $requestStack;
+@@ -114,7 +113,7 @@ class CacheMetricsCacheTagsInvalidator implements CacheTagsInvalidatorInterface
+           'request_id' => getenv('HTTP_X_REQUEST_ID'),
+           // A Cloudflare trace header.
+           'cf_ray' => $this->requestStack->getCurrentRequest()->headers->get('CF-RAY'),
+-          'username' => $this->currentUser->getAccountName(),
++          'username' => ($this->currentUser)()->getAccountName(),
+         ];
+         $this->record($attributes);
+       }
