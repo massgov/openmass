@@ -531,11 +531,12 @@ class MassOrgAccessTest extends MassExistingSiteBase {
       'name' => 'Collection tab visibility ' . $this->randomMachineName(),
       'field_organizations' => [['target_id' => $this->orgPageA->id()]],
     ]);
+    $usage_path = Url::fromRoute('entity.taxonomy_term.entity_usage', ['taxonomy_term' => $term->id()])->toString();
     $view_tab = sprintf('ul.tabs a[href="/taxonomy/term/%d"]', $term->id());
-    $usage_tab = sprintf('ul.tabs a[href="/taxonomy/term/%d/usage"]', $term->id());
+    $usage_tab = sprintf('ul.tabs a[href="%s"]', $usage_path);
 
     $this->drupalLogin($this->userA);
-    foreach ([$term->toUrl('edit-form')->toString(), sprintf('/taxonomy/term/%d/usage', $term->id())] as $path) {
+    foreach ([$term->toUrl('edit-form')->toString(), $usage_path] as $path) {
       $this->drupalGet($path);
       $this->assertSession()->statusCodeEquals(200);
       $this->assertSession()->elementNotExists('css', $view_tab);
