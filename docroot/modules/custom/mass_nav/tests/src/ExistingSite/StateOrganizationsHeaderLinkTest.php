@@ -15,7 +15,8 @@ class StateOrganizationsHeaderLinkTest extends MassExistingSiteBase {
   public function testStateOrganizationsHeaderLink(): void {
     $destination = '/massachusetts-state-organizations';
     $utility_menu = '#header .ma__utility-nav';
-    $header_link = $utility_menu . ' a[href="' . $destination . '"]';
+    $destination_link = 'a[href="' . $destination . '"]';
+    $header_link = $utility_menu . ' ' . $destination_link;
     $query = ['utm_source' => 'header-link-test', 'page' => 1];
     $assert = $this->assertSession();
 
@@ -33,7 +34,8 @@ class StateOrganizationsHeaderLinkTest extends MassExistingSiteBase {
 
     $this->drupalGet('<front>');
     $assert->statusCodeEquals(200);
-    $assert->elementsCount('css', $header_link, 2);
+    $assert->elementsCount('css', '#header .js-utility-nav--wide ' . $destination_link, 1);
+    $assert->elementsCount('css', '#header .js-utility-nav--narrow ' . $destination_link, 1);
   }
 
 }

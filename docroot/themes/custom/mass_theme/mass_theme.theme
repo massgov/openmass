@@ -3876,8 +3876,9 @@ function mass_theme_preprocess_menu(&$variables) {
     // The State Organizations link is hidden on its destination route.
     $variables['#cache']['contexts'][] = 'route';
     $route_match = \Drupal::routeMatch();
-    $current_node_uri = $route_match->getRouteName() === 'entity.node.canonical'
-      ? 'entity:node/' . $route_match->getRawParameter('node')
+    $current_route = $route_match->getRouteName();
+    $current_node_id = $current_route === 'entity.node.canonical'
+      ? $route_match->getRawParameter('node')
       : NULL;
 
     // Get Theme settings languages if available.
@@ -3932,17 +3933,20 @@ function mass_theme_preprocess_menu(&$variables) {
 
           if ($node->hasField('field_links') && $node->getTitle() != 'Log in to...') {
             $links = [];
-            $filter_self_links = $current_node_uri !== NULL && $item['title'] === 'State Organizations';
+            $filter_self_links = $current_node_id !== NULL && $item['title'] === 'State Organizations';
             foreach ($node->get('field_links') as $link) {
               $uri = $link->uri;
-              if ($filter_self_links && $uri === $current_node_uri) {
+              $is_external = UrlHelper::isExternal($uri);
+              $url = $is_external ? NULL : Url::fromUri($uri);
+              if ($filter_self_links && $url?->isRouted()
+                && $url->getRouteName() === $current_route
+                && (string) ($url->getRouteParameters()['node'] ?? '') === (string) $current_node_id) {
                 continue;
               }
-              $is_external = UrlHelper::isExternal($uri);
               $links[] = [
                 'type' => $is_external ? 'external' : 'internal',
                 'text' => $link->computed_title,
-                'href' => $is_external ? $uri : Url::fromUri($uri),
+                'href' => $url ?? $uri,
               ];
               if (!$is_external && strpos($uri, 'entity:node') !== FALSE) {
                 $variables['#cache']['tags'][] = 'node:' . preg_replace('/\D/', '', $uri);
