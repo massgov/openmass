@@ -46,9 +46,8 @@ class CollectionTermHooks {
    *
    * The View tab is removed for users without "rabbit hole bypass
    * taxonomy_term", because Rabbit Hole answers the term page with a 404 for
-   * them. The "Pages linking here" tab is removed for users who edit
-   * Collections through the Collection listing rather than as vocabulary
-   * editors.
+   * them. The "Pages linking here" tab is removed for editors: users who are
+   * neither vocabulary editors nor allowed to bypass organization access.
    */
   #[Hook('menu_local_tasks_alter')]
   public function menuLocalTasksAlter(array &$data, string $route_name, RefinableCacheableDependencyInterface &$cacheability): void {
@@ -62,7 +61,10 @@ class CollectionTermHooks {
     if (!$this->currentUser->hasPermission('rabbit hole bypass taxonomy_term')) {
       unset($data['tabs'][0]['entity.taxonomy_term.canonical']);
     }
-    if (!$this->currentUser->hasPermission('administer taxonomy') && !$this->currentUser->hasPermission('edit terms in collections')) {
+    $keeps_usage_tab = $this->currentUser->hasPermission('administer taxonomy')
+      || $this->currentUser->hasPermission('edit terms in collections')
+      || $this->currentUser->hasPermission('bypass org access');
+    if (!$keeps_usage_tab) {
       unset($data['tabs'][0]['entity_usage.entities:taxonomy_term.entity_usage']);
     }
   }

@@ -557,6 +557,19 @@ class MassOrgAccessTest extends MassExistingSiteBase {
     $this->assertSession()->statusCodeEquals(200);
     $this->assertSession()->elementExists('css', $usage_tab);
     $this->assertSession()->elementNotExists('css', $view_tab);
+
+    // Content Team bypasses organization access and Rabbit Hole, so it keeps
+    // both tabs.
+    $content_team = $this->createUser();
+    $content_team->addRole('editor');
+    $content_team->addRole('content_team');
+    $content_team->activate();
+    $content_team->save();
+    $this->drupalLogin($content_team);
+    $this->drupalGet($term->toUrl('edit-form'));
+    $this->assertSession()->statusCodeEquals(200);
+    $this->assertSession()->elementExists('css', $usage_tab);
+    $this->assertSession()->elementExists('css', $view_tab);
   }
 
   /**
