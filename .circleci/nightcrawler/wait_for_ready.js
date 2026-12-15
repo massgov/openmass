@@ -14,7 +14,7 @@ function cacheBusted(url, hop) {
  * The deadline includes requests and delays, even if a request hangs.
  */
 async function waitForReady(base, requestOptions, {
-  timeout = 300000,
+  timeout = 600000,
   interval = 5000,
   requiredSuccesses = 3,
   maxRedirects = 5,

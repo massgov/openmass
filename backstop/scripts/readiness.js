@@ -214,7 +214,7 @@ async function thirdPartyWidget(page, scenario, type, condition, attempt = creat
   }
 }
 
-async function warmup(context, url, expectedStatus = 200, { attempts = 3, delay = 1000, timeout = 15000, headers } = {}) {
+async function warmup(context, url, expectedStatus = 200, { attempts = 3, delay = 1000, maxDelay = Infinity, timeout = 15000, headers } = {}) {
   for (let attempt = 1; attempt <= attempts; attempt++) {
     let status;
     let failure;
@@ -229,7 +229,7 @@ async function warmup(context, url, expectedStatus = 200, { attempts = 3, delay 
     }
     if (attempt === attempts || status !== undefined && !transient(status)) throw failure;
     console.warn(`[Readiness] Warmup attempt ${attempt} failed; retrying ${safeUrl(url)}`);
-    await pause(delay * 2 ** (attempt - 1));
+    await pause(Math.min(delay * 2 ** (attempt - 1), maxDelay));
   }
 }
 
