@@ -42,22 +42,29 @@ class CollectionTermHooks {
   }
 
   /**
-   * Hides the raw term page tab on Collection edit forms.
+   * Trims the tabs on every Collection term page (edit form, usage page).
+   *
+   * The View tab is removed for users without "rabbit hole bypass
+   * taxonomy_term", because Rabbit Hole answers the term page with a 404 for
+   * them. The "Pages linking here" tab is removed for users who edit
+   * Collections through the Collection listing rather than as vocabulary
+   * editors.
    */
   #[Hook('menu_local_tasks_alter')]
   public function menuLocalTasksAlter(array &$data, string $route_name, RefinableCacheableDependencyInterface &$cacheability): void {
-    if ($route_name !== 'entity.taxonomy_term.edit_form') {
-      return;
-    }
-
     $term = $this->routeMatch->getParameter('taxonomy_term');
-    if (!$term instanceof TermInterface || $term->bundle() !== 'collections' || $this->currentUser->hasPermission('bypass org access')) {
+    if (!$term instanceof TermInterface || $term->bundle() !== 'collections') {
       return;
     }
-
-    unset($data['tabs'][0]['entity.taxonomy_term.canonical']);
     $cacheability->addCacheableDependency($term);
     $cacheability->addCacheContexts(['user.permissions']);
+
+    if (!$this->currentUser->hasPermission('rabbit hole bypass taxonomy_term')) {
+      unset($data['tabs'][0]['entity.taxonomy_term.canonical']);
+    }
+    if (!$this->currentUser->hasPermission('administer taxonomy') && !$this->currentUser->hasPermission('edit terms in collections')) {
+      unset($data['tabs'][0]['entity_usage.entities:taxonomy_term.entity_usage']);
+    }
   }
 
   /**

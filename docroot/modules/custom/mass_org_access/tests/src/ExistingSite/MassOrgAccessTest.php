@@ -386,7 +386,8 @@ class MassOrgAccessTest extends MassExistingSiteBase {
       $this->assertFalse($breadcrumb->access('view', $user));
       $this->assertFalse($breadcrumb->access('edit', $user));
       $form = $this->buildCollectionTermForm($term, $user);
-      $this->assertFalse($form['field_all_collection_breadcrumb']['#access'] ?? FALSE);
+      $this->assertArrayHasKey('field_all_collection_breadcrumb', $form);
+      $this->assertFalse($form['field_all_collection_breadcrumb']['#access'] ?? TRUE, sprintf('The breadcrumb link text must be hidden from the %s role.', $role));
     }
 
     // Content Team creates Collections and also has the editor permission.
@@ -520,19 +521,41 @@ class MassOrgAccessTest extends MassExistingSiteBase {
   }
 
   /**
-   * Collection editors do not see the taxonomy term canonical-page tab.
+   * Collection editors see neither the View tab nor "Pages linking here".
+   *
+   * The View tab leads to the raw term page, which Rabbit Hole answers with a
+   * 404 for them, on every Collection term page, the usage page included.
    */
   public function testCollectionEditorDoesNotSeeTermViewTab(): void {
     $term = $this->createTerm(Vocabulary::load('collections'), [
       'name' => 'Collection tab visibility ' . $this->randomMachineName(),
       'field_organizations' => [['target_id' => $this->orgPageA->id()]],
     ]);
+    $view_tab = sprintf('ul.tabs a[href="/taxonomy/term/%d"]', $term->id());
+    $usage_tab = sprintf('ul.tabs a[href="/taxonomy/term/%d/usage"]', $term->id());
 
     $this->drupalLogin($this->userA);
-    $this->drupalGet($term->toUrl('edit-form'));
+    foreach ([$term->toUrl('edit-form')->toString(), sprintf('/taxonomy/term/%d/usage', $term->id())] as $path) {
+      $this->drupalGet($path);
+      $this->assertSession()->statusCodeEquals(200);
+      $this->assertSession()->elementNotExists('css', $view_tab);
+      $this->assertSession()->elementNotExists('css', $usage_tab);
+    }
 
+    // Vocabulary-level editors keep "Pages linking here"; the View tab still
+    // depends on the Rabbit Hole bypass.
+    // The usage page needs "access entity usage statistics", which the editor
+    // role grants and the Collection Administrator role does not.
+    $collection_administrator = $this->createUser();
+    $collection_administrator->addRole('editor');
+    $collection_administrator->addRole('collection_administrator');
+    $collection_administrator->activate();
+    $collection_administrator->save();
+    $this->drupalLogin($collection_administrator);
+    $this->drupalGet($term->toUrl('edit-form'));
     $this->assertSession()->statusCodeEquals(200);
-    $this->assertSession()->elementNotExists('css', sprintf('ul.tabs a[href="/taxonomy/term/%d"]', $term->id()));
+    $this->assertSession()->elementExists('css', $usage_tab);
+    $this->assertSession()->elementNotExists('css', $view_tab);
   }
 
   /**
