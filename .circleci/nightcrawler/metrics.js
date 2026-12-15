@@ -19,13 +19,23 @@ function serverErrors(responses, label, max) {
   var failed = responses.filter(function(response) {
     return response.statusCode > 499;
   });
-  var level = failed >= max ? 0 : 2;
+  var level = failed.length > max ? 2 : 0;
 
   return new metrics.Number(label, level, failed.length);
+}
+
+// Requests that answered only after a 502, 503 or 504 was repeated. A warning,
+// not a failure: the page works, the server was briefly unavailable.
+function recovered(responses, label) {
+  var count = responses.filter(function(response) {
+    return response.statusCode < 500 && response.retriedAfter && response.retriedAfter.length > 0;
+  }).length;
+  return new metrics.Number(label, count > 0 ? 1 : 0, count);
 }
 
 
 module.exports = {
   responseTime: responseTime,
-  serverErrors: serverErrors
+  serverErrors: serverErrors,
+  recovered: recovered
 }
