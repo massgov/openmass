@@ -113,6 +113,45 @@ With `--force-reference`, references come from `--reference` and test screenshot
 come from `--target` (`test` means stage.mass.gov). These references stay within
 the comparison job and do not update the shared production baseline.
 
+### Results in the pull request
+
+After a comparison, `backstop_test` posts a summary to the open pull request
+of the branch that CircleCI checked out. For `ma:ci:backstop-compare` that is
+`--ci-branch`, `develop` by default. The summary is one comment that starts
+with `<!-- backstop-summary -->`, and every later run edits it instead of adding
+another one.
+
+- When all screenshots match, the comment is one line with links to the job
+  and the HTML report.
+- Otherwise it gives the pass and fail counts, a link to the HTML report and a
+  table of the failed screenshots, sorted with capture errors first, then by
+  mismatch. Each row has the scenario URL, the mismatch, the size change (test
+  minus reference), the capture error if there was one, what the diagnostics
+  recorded for the test and reference captures (failed images, embeds that
+  did not load, retries, masked homepage news, redirects without credentials)
+  and links to the reference, test and diff images. The diff images of the
+  first six failures are shown in the comment. GitHub's image proxy does not
+  show images over about 5 MB, so larger diff images are only linked. The
+  table stops at 30 rows and points to the HTML report for the rest.
+- When Backstop wrote no report (for example after a failed preflight), the
+  comment says so in one line.
+- Without an open pull request, for example in the nightly `deploy_cd` run on
+  `develop`, the summary is only printed in the job log.
+
+The links point to the job artifacts, which are public and stay as long as
+CircleCI keeps artifacts. The step runs after `store_artifacts`, also when the
+test failed, and posts with the `GITHUB_MASSGOV_BOT_TOKEN` project variable,
+the token Danger uses. If posting fails, the step logs why and the job result
+does not change.
+
+To check the summary of a local run without posting it:
+
+```bash
+node backstop/scripts/pr-summary.js --reference=prod --target=local --dry-run --output=/tmp/backstop-summary.md
+```
+
+Outside CircleCI the summary has no artifact links.
+
 ## Credentials
 
 Protected targets send HTTP credentials with the first request to the target
@@ -374,3 +413,10 @@ captures at desktop/mobile sizes, failed CSS/images, HTTP status handling,
 credentials and redirects, retries and abandoned attempts, embed deadlines and
 placeholders, and both Tableau API generations. After changing capture behavior, review and
 regenerate reference images before using them for a release comparison.
+
+The tests of the pull request summary need no browser or `docroot/core` and run
+in the same CircleCI job:
+
+```bash
+node --test backstop/scripts/pr-summary.test.js
+```
