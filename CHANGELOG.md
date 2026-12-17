@@ -1,5 +1,30 @@
 
 
+## [0.501.1] - December 16, 2026
+
+### Security
+  - DP-49939: Update Drupal core to 11.4.15. Key auth to 2.2.5
+
+
+
+## [0.501.0] - December 15, 2026
+
+### Added
+  - DP-48227: Adds 50 and 100 as public CSV table row-per-page options. Author default remains capped at 15.
+  - DP-49393: Added Subject Matter Expert / Content Owner Field to Report Views
+  
+### Changed
+  - DP-49573: Nightcrawl waits for site to be available, allow more time for curated lists TTFB.
+  - DP-49573: Nightcrawl repeats requests answered with 502, 503 or 504 and reports pages that recovered as warnings instead of failures.
+  - DP-49578: Reduce Backstop false positives with page readiness checks, stable embed captures, placeholders for failed third-party embeds, and correctly isolated reference comparisons.
+  - DP-49689: The listing description on decision page is now included in collection search filter.
+  - DP-49862: Activity field on location page now allows info details. Help text now recommends using that type. Location details still allowed but deprecated.
+  
+### Security
+  - DP-49578: Keep lower environment HTTP credentials out of Backstop scenario URLs and reports, and send them to the target origin only.
+  
+
+
 ## [0.500.0] - December 8, 2026
 
 ### Changed
