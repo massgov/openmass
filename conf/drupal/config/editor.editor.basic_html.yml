@@ -6,7 +6,6 @@ dependencies:
     - filter.format.basic_html
   module:
     - ckeditor5
-    - mass_inline_message
 format: basic_html
 editor: ckeditor5
 settings:
@@ -16,6 +15,7 @@ settings:
       - italic
       - superscript
       - subscript
+      - textPartLanguage
       - '|'
       - link
       - mediaEntityDownload
@@ -94,6 +94,8 @@ settings:
         - heading4
         - heading5
         - heading6
+    ckeditor5_language:
+      language_list: site_configured
     ckeditor5_list:
       properties:
         reversed: false
@@ -141,13 +143,13 @@ settings:
         -
           enabled: true
           weight: -3
-          search: '<span[^>]*>'
-          replace: ''
+          search: '<span\b(?![^>]*\s(?:lang|dir)=)[^>]*>((?:(?!<\/?span\b).)*?)<\/span>'
+          replace: $1
         -
           enabled: true
           weight: -2
-          search: '<\/span>'
-          replace: ''
+          search: '<span\b(?![^>]*\s(?:lang|dir)=)[^>]*>((?:(?!<\/?span\b).)*?)<\/span>'
+          replace: $1
         -
           enabled: true
           weight: -1
@@ -190,7 +192,6 @@ settings:
         - '<h5 id>'
         - '<h6 id>'
         - '<drupal-entity data-entity-type data-entity-substitution data-embed-button>'
-        - '<mass-inline-message data-title data-type>'
         - '<kbd>'
         - '<samp>'
     ckeditor5_style:
