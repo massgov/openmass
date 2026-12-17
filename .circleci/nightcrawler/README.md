@@ -17,7 +17,8 @@ Redirects within the target origin are followed (up to five hops), and every
 hop gets its own cache-busting parameter; redirects to another origin do not
 count as readiness.
 
-Readiness checks stop after five minutes. If the site is still unavailable,
+Readiness checks stop after ten minutes (right after a deploy, stage has
+answered 503 for about five). If the site is still unavailable,
 setup fails with the last probe result and the crawl does not start. Readiness
 probes are excluded from crawl results and response-time metrics. This applies
 to both DDEV and CircleCI runs.
