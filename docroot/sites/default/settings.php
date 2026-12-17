@@ -120,7 +120,6 @@ if(isset($_ENV['AH_SITE_ENVIRONMENT'])) {
 $config['akamai.settings']['rest_api_url'] = getenv('AKAMAI_REST_API_URL') ?: 'https://xxxx-xxxxxxxxxxxxxxxx-xxxxxxxxxxxxxxxx.luna.akamaiapis.net/';
 $config['mass_analytics.settings']['looker_studio_url'] = getenv('LOOKER_STUDIO_URL');
 $config['mailchimp_transactional.settings']['mailchimp_transactional_api_key'] = getenv('MANDRILL_API_KEY');
-$config['key.key.real_aes']['key_provider_settings']['key_value'] = getenv('REAL_AES_KEY_VALUE');
 $config['geocoder.geocoder_provider.opencage']['configuration']['apiKey'] = getenv('GEOCODER_OPENCAGE_API_KEY');
 
 // Add database connection for Service Details migration.
