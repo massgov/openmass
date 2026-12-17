@@ -14,6 +14,7 @@
     },
     create: function (context) {
       var $elements = $(once('massAccordionCreate', '.js-accordion', context));
+      var resizeHandlers = [];
       $elements.each(function (index) {
         // To ensure applying js-accordion only once.
         // Mayflower adds js-accordion as data, so we
@@ -53,7 +54,7 @@
           }
         });
 
-        $(window).resize(function () {
+        function onResize() {
           var temp = checkActive($el);
 
           if (temp !== active && !temp) {
@@ -63,7 +64,10 @@
           }
 
           active = temp;
-        }).resize();
+        }
+
+        resizeHandlers.push(onResize);
+        $(window).on('resize', onResize).trigger('resize');
       });
 
       function checkActive($el) {
@@ -73,6 +77,12 @@
         }
         return value === 'false' ? false : true;
       }
+
+      return function () {
+        resizeHandlers.forEach(function (handler) {
+          $(window).off('resize', handler);
+        });
+      };
     }
   };
 

@@ -32,6 +32,8 @@
       drupalSettings.decisionTree.responses = [];
       var currentStep;
       var currentParams;
+      var pendingFocusHash;
+      var removeAccordionResizeHandlers;
 
       if (typeof drupalSettings.decisionTree !== 'undefined') {
         rootId = Object.keys(drupalSettings.decisionTree)[0];
@@ -51,6 +53,10 @@
             responses: drupalSettings.decisionTree.responses
           };
 
+          if (removeAccordionResizeHandlers) {
+            removeAccordionResizeHandlers();
+          }
+
           switch (currentStepType()) {
             case 'root':
               $content.html(rootContentTpl(data));
@@ -64,9 +70,9 @@
           }
 
           initializeButtons();
-          Drupal.behaviors.MassAccordions.create($content);
-          if ($('.js-ma-responsive-video').length) {
-            window.fitVids($('.js-ma-responsive-video'));
+          removeAccordionResizeHandlers = Drupal.behaviors.MassAccordions.create($content[0]);
+          if (typeof window.fitvids === 'function') {
+            window.fitvids('.main-content .js-ma-responsive-video');
           }
         }
       };
@@ -77,6 +83,8 @@
       function onHashChange() {
         // Update the destination parameter on edit URLs.
         var hash = window.location.hash;
+        var focusStep = hash === pendingFocusHash;
+        pendingFocusHash = null;
         if (hash) {
           $('a[href*="?destination"]').each(function () {
             var hrefArray = $(this).attr('href').split('#');
@@ -89,6 +97,13 @@
         getParams();
         updateResponsesFromParam();
         displayStep(currentParams.step);
+
+        if (focusStep) {
+          var stepHeading = $content.find('.ma__decision-tree__qa[tabindex="-1"]')[0];
+          if (stepHeading) {
+            stepHeading.focus({preventScroll: true});
+          }
+        }
 
         // scroll newly-rendered section into view
         $('html,body').animate({
@@ -254,13 +269,24 @@
       }
 
       /**
+       * Advances the tree and requests focus after the next step is rendered.
+       */
+      function advanceWithFocus() {
+        var nextHash = '#' + concatParams();
+        if (nextHash !== window.location.hash) {
+          pendingFocusHash = nextHash;
+          window.location.hash = nextHash;
+        }
+      }
+
+      /**
        * Adds custom button/link functionality. Used after content is rendered.
        */
       function initializeButtons() {
         // Start the decision tree.
         $('.ma__decision-tree-node a.start').click(function () {
           currentParams.step = root.startId;
-          window.location.hash = concatParams();
+          advanceWithFocus();
           return false;
         });
 
@@ -282,7 +308,7 @@
             updateParamFromResponses();
           }
 
-          window.location.hash = concatParams();
+          advanceWithFocus();
         });
 
         // Remove the most recent response and go back a step.
