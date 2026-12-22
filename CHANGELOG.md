@@ -1,5 +1,12 @@
 
 
+## [0.501.1] - December 16, 2026
+
+### Security
+  - DP-49939: Update Drupal core to 11.4.15. Key auth to 2.2.5
+
+
+
 ## [0.501.0] - December 15, 2026
 
 ### Added
