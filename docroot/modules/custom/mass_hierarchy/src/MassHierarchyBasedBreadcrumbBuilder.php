@@ -12,6 +12,7 @@ use Drupal\Core\Link;
 use Drupal\Core\Routing\AdminContext;
 use Drupal\Core\Routing\RouteMatchInterface;
 use Drupal\Core\StringTranslation\TranslatableMarkup;
+use Drupal\Core\Url;
 use Drupal\entity_hierarchy\Storage\QueryBuilderFactory;
 use Drupal\entity_hierarchy\Storage\RecordCollectionCallable;
 use Drupal\entity_hierarchy_breadcrumb\HierarchyBasedBreadcrumbBuilder;
@@ -63,7 +64,7 @@ class MassHierarchyBasedBreadcrumbBuilder extends HierarchyBasedBreadcrumbBuilde
       }
     }
 
-    if ($route_match->getRouteName() == 'view.collection_all.page_all') {
+    if (in_array($route_match->getRouteName(), ['view.collection_all.page_all', 'view.collection_topic.page_topic'], TRUE)) {
       return TRUE;
     }
 
@@ -84,6 +85,8 @@ class MassHierarchyBasedBreadcrumbBuilder extends HierarchyBasedBreadcrumbBuilde
   public function build(RouteMatchInterface $route_match) {
     $breadcrumb = new Breadcrumb();
     $breadcrumb->addCacheContexts(['route']);
+    $route_name = $route_match->getRouteName();
+    $collection_link = NULL;
     /** @var \Drupal\Core\Entity\ContentEntityInterface $route_entity */
     if (!empty($route_match->getRouteObject()->getOption('parent_node'))) {
       $route_entity = $route_match->getRouteObject()->getOption('parent_node');
@@ -97,15 +100,30 @@ class MassHierarchyBasedBreadcrumbBuilder extends HierarchyBasedBreadcrumbBuilde
         $route_entity = $route_match->getParameter('node');
       }
     }
-    elseif ($route_match->getRouteName() == "view.collection_all.page_all") {
+    elseif (in_array($route_name, ['view.collection_all.page_all', 'view.collection_topic.page_topic'], TRUE)) {
       $collection = mass_content_get_collection_from_current_page();
+      if (!$collection) {
+        return $breadcrumb;
+      }
       $breadcrumb->addCacheableDependency($collection);
+      if ($route_name === 'view.collection_topic.page_topic') {
+        $label = $collection->hasField('field_all_collection_breadcrumb')
+          ? $collection->get('field_all_collection_breadcrumb')->value
+          : NULL;
+        $collection_link = Link::fromTextAndUrl(
+          $label !== NULL && $label !== '' ? $label : $collection->label(),
+          Url::fromRoute('view.collection_all.page_all', ['collection' => $collection->get('field_url_name')->value]),
+        );
+      }
       /** @var \Drupal\entity_hierarchy\Plugin\Field\FieldType\EntityReferenceHierarchyFieldItemList */
       $field_primary_parent = $collection->field_primary_parent;
       /** @var \Drupal\node\Entity\Node[] */
       $referenced_entities = $field_primary_parent->referencedEntities();
       if (!$referenced_entities) {
-        return $breadcrumb->setLinks([]);
+        return $breadcrumb->setLinks($collection_link ? [
+          Link::createFromRoute(new TranslatableMarkup('Home'), '<front>'),
+          $collection_link,
+        ] : []);
       }
       $route_entity = end($referenced_entities);
     }
@@ -174,6 +192,9 @@ class MassHierarchyBasedBreadcrumbBuilder extends HierarchyBasedBreadcrumbBuilde
       // For microsites, the home link is the microsite root.
       // If we're not in a microsite, add the home link.
       array_unshift($links, Link::createFromRoute(new TranslatableMarkup('Home'), '<front>'));
+    }
+    if ($collection_link) {
+      $links[] = $collection_link;
     }
     $breadcrumb->setLinks($links);
     return $breadcrumb;
