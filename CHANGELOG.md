@@ -1,5 +1,16 @@
 
 
+## [0.502.0] - December 22, 2026
+
+### Fixed
+  - DP-48656: Fixes a 500 error on document admin views when two or more organizations are selected in the Organization filter, and lists a document tagged with several of the selected organizations only once.
+  - DP-48656: Raises the 128 character limit of the Organization filter on content and document admin views, so several organizations fit.
+  
+### Changed
+  - DP-49579: Updated Mayflower to use MDS color tokens for borders
+  
+
+
 ## [0.501.1] - December 16, 2026
 
 ### Security
