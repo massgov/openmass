@@ -214,22 +214,34 @@ async function thirdPartyWidget(page, scenario, type, condition, attempt = creat
   }
 }
 
-async function warmup(context, url, expectedStatus = 200, { attempts = 3, delay = 1000, timeout = 15000, headers } = {}) {
-  for (let attempt = 1; attempt <= attempts; attempt++) {
+// Gives up after the given number of attempts or after maxWait milliseconds,
+// whichever comes first. maxWait includes the requests themselves, so slow or
+// hanging responses reduce the number of attempts instead of adding to the wait.
+async function warmup(context, url, expectedStatus = 200, { attempts = 3, delay = 1000, maxDelay = Infinity, maxWait = Infinity, timeout = 15000, headers } = {}) {
+  const deadline = Date.now() + maxWait;
+  let lastAnswer;
+  for (let attempt = 1; ; attempt++) {
     let status;
     let failure;
     try {
-      const response = await context.request.get(url, { timeout, headers });
+      // Playwright treats a zero timeout as no timeout.
+      const response = await context.request.get(url, { timeout: Math.max(1, Math.min(timeout, deadline - Date.now())), headers });
       status = response.status();
       await response.dispose();
       if (status === expectedStatus) return;
-      failure = new Error(`Expected HTTP ${expectedStatus}, received ${status} at ${safeUrl(url)}`);
+      failure = lastAnswer = new Error(`Expected HTTP ${expectedStatus}, received ${status} at ${safeUrl(url)}`);
     } catch (error) {
       failure = new Error(`Warmup request failed (${error.name}) at ${safeUrl(url)}`);
     }
     if (attempt === attempts || status !== undefined && !transient(status)) throw failure;
+    const wait = Math.min(delay * 2 ** (attempt - 1), maxDelay);
+    if (Date.now() + wait >= deadline) {
+      // The last request may have been cut short by the deadline, which says
+      // nothing about the site; report the last real answer when there is one.
+      throw new Error(`Site was not ready within ${maxWait / 1000}s. ${(lastAnswer ?? failure).message}`);
+    }
     console.warn(`[Readiness] Warmup attempt ${attempt} failed; retrying ${safeUrl(url)}`);
-    await pause(delay * 2 ** (attempt - 1));
+    await pause(wait);
   }
 }
 

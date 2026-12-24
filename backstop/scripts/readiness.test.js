@@ -245,6 +245,36 @@ test('warmup retries transient failures, rejects unexpected 404s, and accepts ex
   } finally { await context.close(); }
 });
 
+test('warmup maxWait bounds the whole wait, including hanging requests, and reports the last real answer', async () => {
+  const context = await browser.newContext();
+  try {
+    let requests = 0;
+    handle = (request, response) => {
+      // The first request gets a 503, the following ones never answer.
+      if (++requests === 1) { response.writeHead(503); response.end(); }
+      return true;
+    };
+    let started = Date.now();
+    await assert.rejects(
+      readiness.warmup(context, origin, 200, { attempts: Infinity, delay: 10, maxDelay: 20, maxWait: 700, timeout: 300 }),
+      /not ready within 0\.7s\. Expected HTTP 200, received 503/,
+    );
+    assert.ok(Date.now() - started < 1500, `Waited ${Date.now() - started}ms`);
+    assert.ok(requests >= 3, 'A hanging request must be retried within the limit');
+
+    // The deadline also cuts off a request with a longer timeout of its own.
+    handle = () => true;
+    started = Date.now();
+    await assert.rejects(
+      readiness.warmup(context, origin, 200, { attempts: Infinity, delay: 10, maxDelay: 20, maxWait: 400, timeout: 15000 }),
+      /not ready within 0\.4s\. Warmup request failed \(TimeoutError\)/,
+    );
+    assert.ok(Date.now() - started < 1500, `Waited ${Date.now() - started}ms`);
+  } finally {
+    await context.close();
+  }
+});
+
 test('authentication survives absolute redirects in warmup and browser navigation without reaching another origin', async () => {
   // Reserved URL characters must reach the server unchanged.
   const credentials = { LOWER_ENVIR_AUTH_USER: 'fixture%40@user', LOWER_ENVIR_AUTH_PASS: 'fixture:%#/?pass' };
@@ -642,6 +672,34 @@ test('CI preflight requires consecutive successful stylesheet checks after a fai
   assert.equal(stylesheets, 3, stderr);
   assert.match(stderr, /Preflight attempt 1 failed at the stylesheets check: Error: Stylesheet failed: http:\/\/127\.0\.0\.1:\d+\/style\.css \(HTTP 404\)/);
   assert.match(stdout, /two consecutive document and stylesheet checks/);
+});
+
+test('preflight waits while the target answers 503 after a deploy, and fails at once on a non-transient status', async () => {
+  let documents = 0;
+  handle = (request, response) => {
+    if (request.url === '/') {
+      documents++;
+      if (documents <= 4) { response.writeHead(503); response.end('Service Unavailable'); return true; }
+      response.writeHead(200, { 'content-type': 'text/html' }); response.end(html()); return true;
+    }
+    return false;
+  };
+  const run = warmup => promisify(execFile)(process.execPath, ['-e', `require(${JSON.stringify(path.join(__dirname, 'preflight.js'))})({ warmup: ${JSON.stringify(warmup)} }).catch(error => { console.error(error.message); process.exitCode = 1; });`, '--', '--target=tugboat', `--tugboat=${origin}`]);
+  // The default three warmup attempts give up while the site still answers 503.
+  await assert.rejects(run({ attempts: 3, delay: 10 }), error => { assert.match(error.stderr, /received 503/); return true; });
+  documents = 0;
+  const { stdout, stderr } = await run({ attempts: 8, delay: 10, maxDelay: 20 });
+  assert.match(stdout, /two consecutive document and stylesheet checks/, stderr);
+  assert.equal((stderr.match(/Warmup attempt \d+ failed/g) || []).length, 4);
+  documents = 0;
+  handle = (request, response) => {
+    if (request.url !== '/') return false;
+    documents++;
+    response.writeHead(404); response.end();
+    return true;
+  };
+  await assert.rejects(run({ attempts: 8, delay: 10, maxDelay: 20 }), error => { assert.match(error.stderr, /received 404/); return true; });
+  assert.equal(documents, 1, 'A non-transient status must not be retried');
 });
 
 test('a hanging stylesheet uses up one preflight check instead of the whole preflight', async () => {

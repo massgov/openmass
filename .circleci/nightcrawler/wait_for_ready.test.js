@@ -151,6 +151,19 @@ test('a redirect loop within the origin does not count as readiness', async t =>
   assert.equal(requests, 3);
 });
 
+test('a probe cut off by the deadline keeps the last real answer in the error', async t => {
+  let requests = 0;
+  const base = await serve(t, (req, res) => {
+    // The first probe gets a 503, the next one never answers.
+    if (++requests === 1) { res.writeHead(503); res.end(); }
+  });
+
+  await assert.rejects(
+    waitForReady(base, {}, { ...settings, timeout: 300, interval: 5 }),
+    /did not become ready within 0\.3s\. Last probe: HTTP 503\. Crawl was not started/,
+  );
+});
+
 test('treats malformed redirects as failed probes', async t => {
   const base = await serve(t, (req, res) => {
     res.writeHead(302, { Location: 'http://[' });
