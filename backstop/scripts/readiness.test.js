@@ -245,6 +245,36 @@ test('warmup retries transient failures, rejects unexpected 404s, and accepts ex
   } finally { await context.close(); }
 });
 
+test('warmup maxWait bounds the whole wait, including hanging requests, and reports the last real answer', async () => {
+  const context = await browser.newContext();
+  try {
+    let requests = 0;
+    handle = (request, response) => {
+      // The first request gets a 503, the following ones never answer.
+      if (++requests === 1) { response.writeHead(503); response.end(); }
+      return true;
+    };
+    let started = Date.now();
+    await assert.rejects(
+      readiness.warmup(context, origin, 200, { attempts: Infinity, delay: 10, maxDelay: 20, maxWait: 700, timeout: 300 }),
+      /not ready within 0\.7s\. Expected HTTP 200, received 503/,
+    );
+    assert.ok(Date.now() - started < 1500, `Waited ${Date.now() - started}ms`);
+    assert.ok(requests >= 3, 'A hanging request must be retried within the limit');
+
+    // The deadline also cuts off a request with a longer timeout of its own.
+    handle = () => true;
+    started = Date.now();
+    await assert.rejects(
+      readiness.warmup(context, origin, 200, { attempts: Infinity, delay: 10, maxDelay: 20, maxWait: 400, timeout: 15000 }),
+      /not ready within 0\.4s\. Warmup request failed \(TimeoutError\)/,
+    );
+    assert.ok(Date.now() - started < 1500, `Waited ${Date.now() - started}ms`);
+  } finally {
+    await context.close();
+  }
+});
+
 test('authentication survives absolute redirects in warmup and browser navigation without reaching another origin', async () => {
   // Reserved URL characters must reach the server unchanged.
   const credentials = { LOWER_ENVIR_AUTH_USER: 'fixture%40@user', LOWER_ENVIR_AUTH_PASS: 'fixture:%#/?pass' };

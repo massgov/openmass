@@ -8,9 +8,11 @@ const { safeMessage } = require('./diagnostic-utils');
 // six checks instead of the whole preflight.
 // Right after a deploy the target can answer 503 for several minutes (seen on
 // stage after deploy-test-refresh-db). The warmup in before() therefore waits
-// up to about ten minutes here, ten seconds apart, while the answer is a
-// transient status (5xx, 408, 429). Any other unexpected status fails at once.
-const AFTER_DEPLOY_WARMUP = { attempts: 62, delay: 1000, maxDelay: 10000 };
+// up to ten minutes here, at most ten seconds between requests, while requests
+// fail or answer a transient status (5xx, 408, 429). The limit is wall-clock
+// time, so slow or timed-out requests do not extend it. Any other unexpected
+// status fails at once.
+const AFTER_DEPLOY_WARMUP = { attempts: Infinity, delay: 1000, maxDelay: 10000, maxWait: 600000 };
 
 async function preflight({ stylesheetTimeout = 10000, warmup = AFTER_DEPLOY_WARMUP } = {}) {
   const representative = config.scenarios.find(scenario => scenario.label === 'Homepage') ||
