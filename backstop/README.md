@@ -331,6 +331,13 @@ references with this behavior before comparing.
 
 CircleCI runs a representative page and stylesheet preflight before reference
 and test jobs, requiring two consecutive successful checks out of six attempts.
+Before those checks the preflight waits for the target to answer: right after a
+deploy stage can answer 503 for several minutes, so it retries failed requests
+and transient statuses (5xx, 408, 429) for up to ten minutes. The limit is
+wall-clock time: on a slow or unstable connection it makes fewer attempts, but
+does not wait longer. Any other unexpected status fails at once. The page and
+stylesheet checks that follow have their own two minute limit, so the preflight
+of one target fails after about twelve minutes at most.
 Each stylesheet check is limited to 10 seconds, so a hanging stylesheet uses up
 one attempt instead of the whole preflight. A failed attempt logs which check
 failed (document or stylesheets) and why, such as the HTTP status or the
