@@ -99,7 +99,7 @@ module.exports = async (page, scenario, viewport, isReference, browserContext, c
   ]);
 
   try {
-    await readiness.warmup(browserContext, url.href, scenario.expectedStatus ?? 200, authorization ? { headers: { authorization } } : {});
+    await readiness.warmup(browserContext, url.href, scenario.expectedStatus ?? 200, { ...config.warmup, ...(authorization ? { headers: { authorization } } : {}) });
   } catch (error) {
     readiness.save(page, { outcome: 'readiness-failure', stage: 'warmup', error: error.message });
     throw error;
