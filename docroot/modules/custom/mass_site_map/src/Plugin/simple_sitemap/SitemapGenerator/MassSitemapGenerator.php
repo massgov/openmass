@@ -22,6 +22,12 @@ class MassSitemapGenerator extends DefaultSitemapGenerator {
    *   The array of properties for this URL.
    */
   protected function addUrl(array $url_data): void {
+    array_walk_recursive($url_data, function (&$value) {
+      if (is_string($value)) {
+        $value = $this->replaceInvalidXmlCharacters($value);
+      }
+    });
+
     $this->writer->writeElement('loc', $url_data['url']);
 
     // If more than one language is enabled, add all translation variant URLs
@@ -78,6 +84,25 @@ class MassSitemapGenerator extends DefaultSitemapGenerator {
       }
       $this->writer->endElement();
     }
+  }
+
+  /**
+   * Replaces characters that XML 1.0 does not allow with a space.
+   *
+   * XMLWriter writes them as they are. One vertical tab pasted into a document
+   * title makes the whole sitemap page with 3000 links unreadable for crawlers.
+   * Bytes that are not valid UTF-8 become "?".
+   *
+   * @param string $value
+   *   The text to write.
+   *
+   * @return string
+   *   The text that is safe to write.
+   *
+   * @see https://www.w3.org/TR/xml/#charsets
+   */
+  protected function replaceInvalidXmlCharacters(string $value): string {
+    return preg_replace('/[^\x{9}\x{A}\x{D}\x{20}-\x{D7FF}\x{E000}-\x{FFFD}\x{10000}-\x{10FFFF}]/u', ' ', mb_scrub($value));
   }
 
 }
