@@ -92,6 +92,17 @@ commands:
         default: "./drush/sites/self.site.yml"
     steps:
       - run: "curl --create-dirs -f -o << parameters.destination >> -L https://$GITHUB_MASSGOV_BOT_TOKEN@raw.githubusercontent.com/massgov/massgov-internal-docs/master/self.site.yml"
+  install_ddev:
+    description: "Install the DDEV version set in .circleci/ddev/install-ddev.sh"
+    steps:
+      # The DDEV release archive, so a cache hit downloads nothing from GitHub.
+      - restore_cache:
+          keys:
+            - ddev-v1-{{ arch }}-{{ checksum ".circleci/ddev/install-ddev.sh" }}
+      - run: {name: Install DDEV, command: .circleci/ddev/install-ddev.sh}
+      - save_cache:
+          key: ddev-v1-{{ arch }}-{{ checksum ".circleci/ddev/install-ddev.sh" }}
+          paths: [~/ddev-download]
   enable_cacheability_headers:
     steps:
       - run:
@@ -334,7 +345,6 @@ jobs:
     resource_class: arm.large
     working_directory: /home/circleci/project/code
     environment:
-      DDEV_VERSION: v1.25.0
       DDEV_NONINTERACTIVE: "true"
     parallelism: 6
     steps:
@@ -343,17 +353,10 @@ jobs:
           role_arn: "$MYSQL_REBUILD_AWS_ROLE_TO_ASSUME"
           region: "$MYSQL_REBUILD_AWS_REGION"
           session_duration: "3600"
-      # The DDEV release archive, so a cache hit downloads nothing from GitHub.
-      # Cache keys cannot read job environment variables, so the key follows
-      # install-ddev.sh, which has to change with DDEV_VERSION (checksums).
-      - restore_cache:
-          keys:
-            - ddev-v1-{{ arch }}-{{ checksum ".circleci/ddev/install-ddev.sh" }}
-      - run: {name: Install DDEV, command: .circleci/ddev/install-ddev.sh}
-      - save_cache:
-          key: ddev-v1-{{ arch }}-{{ checksum ".circleci/ddev/install-ddev.sh" }}
-          paths: [~/ddev-download]
+      - install_ddev
       - run: {name: Configure DDEV for CI, command: .circleci/ddev/configure-ddev.sh << parameters.db_image >>}
+      # Selenium is opt-in locally. `ddev service enable` no longer exists.
+      - run: {name: Turn on Selenium, command: mv .ddev/.disabled-services/docker-compose.selenium-chrome.yaml .ddev/}
       - run: {name: Pull database image, command: .circleci/ddev/pull-db-image.sh, no_output_timeout: 30m}
       - run: {name: Start DDEV, command: ddev start -y, no_output_timeout: 30m}
       - run: {name: Wait for mysql, command: .circleci/ddev/wait-for-mysql.sh}
@@ -675,6 +678,8 @@ jobs:
   # If you make changes to this job, consider pushing to a tag that's not 'latest'.
   # That way, your in-progress work does not interfere with build happening in the
   # build_test workflow.
+  # Runs in DDEV like the test job, so the rebuild has the same PHP as the tests
+  # and the same as local development.
   populate:
     description: "Sanitize a mysql database and push to ECR"
     parameters:
@@ -689,24 +694,27 @@ jobs:
       trim_revisions:
         type: boolean
         default: false
-    working_directory: /home/circleci/code/.circleci/mysql-rebuild
+    working_directory: /home/circleci/project/code
     resource_class: << parameters.resource_class >>
     machine:
       image: default
+    environment:
+      DDEV_NONINTERACTIVE: "true"
     steps:
-      - attach_workspace: {at: /home/circleci}
-      - fetch_drush_aliases:
-          destination: /home/circleci/code/drush/sites/self.site.yml
-      - run: docker-compose up -d
-      - run: docker cp /home/circleci/code/. "$(docker-compose ps -q drupal)":/var/www/html
-      - run: docker-compose exec drupal sudo apk add --no-cache --upgrade grep
+      - attach_workspace: {at: /home/circleci/project}
+      - fetch_drush_aliases
+      - install_ddev
+      - run: {name: Configure DDEV for the rebuild, command: .circleci/mysql-rebuild/configure-ddev.sh}
+      # Without hooks: the pre-start hook logs in to ECR, which this job only
+      # needs after the import.
+      - run: {name: Start DDEV, command: ddev start -y --skip-hooks, no_output_timeout: 30m}
       # Waits for mysql to be ready first.
       - run:
           name: Turn off the InnoDB redo log
-          command: ./redo-log.sh disable
+          command: .circleci/mysql-rebuild/redo-log.sh disable
       - run:
           name: Import the production backup
-          command: docker-compose exec drupal .circleci/mysql-rebuild/import-backup.sh
+          command: ddev exec .circleci/mysql-rebuild/import-backup.sh
           no_output_timeout: 60m
       - aws-cli/setup:
           role_arn: "$MYSQL_REBUILD_AWS_ROLE_TO_ASSUME"
@@ -720,39 +728,26 @@ jobs:
             # session has expired. Print when the login itself expires.
             aws ecr get-authorization-token --region "$MYSQL_REBUILD_AWS_REGION" --query 'authorizationData[0].expiresAt' --output text || true
       - run:
-          command: docker-compose exec drupal scripts/ma-refresh-local << parameters.sanitizeOption >>
+          command: ddev exec scripts/ma-refresh-local << parameters.sanitizeOption >>
           no_output_timeout: 30m
       - when:
           condition: << parameters.trim_revisions >>
           steps:
             - run:
                 name: Remove old revisions
-                command: docker-compose exec drupal drush php:script .circleci/mysql-rebuild/trim-revisions.php
+                command: ddev drush php:script .circleci/mysql-rebuild/trim-revisions.php
                 no_output_timeout: 60m
-      - run: docker-compose exec drupal drush cr
+      - run: ddev drush cr
       - run:
           name: Turn the InnoDB redo log back on
-          command: ./redo-log.sh enable
-      - run: docker-compose stop --timeout 60 mysql
-      # The stopped container holds a second copy of the database. Remove it,
-      # otherwise the push runs out of disk on the super-sanitized image.
+          command: .circleci/mysql-rebuild/redo-log.sh enable
       - run:
           name: Commit mysql image
-          command: |
-            container="$(docker-compose ps --all -q mysql)"
-            # docker-compose stop succeeds even when it had to kill MySQL, and
-            # a killed server leaves a data directory that needs crash recovery.
-            exit_code="$(docker inspect -f '{{.State.ExitCode}}' "$container")"
-            if [ "$exit_code" != 0 ]; then
-              echo "MySQL exited with code $exit_code instead of shutting down cleanly." >&2
-              exit 1
-            fi
-            docker commit "$container" "<< parameters.instance >>"
-            docker-compose rm -f mysql
+          command: .circleci/mysql-rebuild/commit-image.sh "<< parameters.instance >>"
           no_output_timeout: 60m
       - run:
           name: Push mysql image
-          command: ./push-image.sh "<< parameters.instance >>"
+          command: .circleci/mysql-rebuild/push-image.sh "<< parameters.instance >>"
           no_output_timeout: 60m
 
   pending_security:
