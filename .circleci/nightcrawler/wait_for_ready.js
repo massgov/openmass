@@ -2,6 +2,12 @@ const request = require('request-promise');
 
 const CACHE_BUSTER = '_nightcrawler_readiness';
 
+function deadlineError() {
+  const error = new Error('Readiness deadline exceeded');
+  error.deadline = true;
+  return error;
+}
+
 // Avoid accepting an old cached page as evidence of readiness.
 function cacheBusted(url, hop) {
   const busted = new URL(url);
@@ -14,7 +20,7 @@ function cacheBusted(url, hop) {
  * The deadline includes requests and delays, even if a request hangs.
  */
 async function waitForReady(base, requestOptions, {
-  timeout = 300000,
+  timeout = 600000,
   interval = 5000,
   requiredSuccesses = 3,
   maxRedirects = 5,
@@ -28,7 +34,7 @@ async function waitForReady(base, requestOptions, {
   // One request, aborted when the overall deadline passes.
   async function send(uri) {
     const remaining = deadline - Date.now();
-    if (remaining <= 0) throw new Error('Readiness deadline exceeded');
+    if (remaining <= 0) throw deadlineError();
     const probe = request({
       ...requestOptions,
       uri,
@@ -48,7 +54,7 @@ async function waitForReady(base, requestOptions, {
         probe,
         new Promise((resolve, reject) => {
           timer = setTimeout(() => {
-            reject(new Error('Readiness deadline exceeded'));
+            reject(deadlineError());
             probe.abort();
           }, remaining);
         }),
@@ -89,7 +95,9 @@ async function waitForReady(base, requestOptions, {
     }
     catch (error) {
       successes = 0;
-      lastResult = error.message;
+      // A probe cut off by the overall deadline says nothing new about the
+      // site; keep the last real answer for the error message.
+      if (!error.deadline || !lastResult.startsWith('HTTP')) lastResult = error.message;
     }
 
     if (successes === requiredSuccesses && Date.now() < deadline) {
