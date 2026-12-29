@@ -90,8 +90,8 @@ class MassSitemapGenerator extends DefaultSitemapGenerator {
    * Replaces characters that XML 1.0 does not allow with a space.
    *
    * XMLWriter writes them as they are. One vertical tab pasted into a document
-   * title makes the whole sitemap page with 3000 links unreadable for crawlers.
-   * Bytes that are not valid UTF-8 become "?".
+   * title makes the whole sitemap page unreadable for crawlers. Bytes that are
+   * not valid UTF-8 become "?".
    *
    * @param string $value
    *   The text to write.

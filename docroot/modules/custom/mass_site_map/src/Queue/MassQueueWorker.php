@@ -5,12 +5,10 @@ declare(strict_types=1);
 namespace Drupal\mass_site_map\Queue;
 
 use Drupal\Core\Cache\Cache;
+use Drupal\Core\Cache\CacheTagsChecksumInterface;
 use Drupal\Core\Database\Connection;
 use Drupal\Core\Database\DatabaseException;
-use Drupal\Core\Lock\LockBackendInterface;
-use Drupal\Core\Logger\LoggerChannelFactoryInterface;
 use Drupal\simple_sitemap\Queue\QueueWorker;
-use Psr\Log\LoggerInterface;
 
 /**
  * Makes every pass of the sitemap generation all or nothing.
@@ -22,37 +20,14 @@ use Psr\Log\LoggerInterface;
  *
  * Here a pass writes everything through a connection of its own (see
  * \Drupal\mass_site_map\Database\SitemapConnection): the queue, the key-value
- * store with the links kept for the next pass, the lock of the contributed
- * worker and the sitemap files. The pass is one transaction on that
- * connection. If the pass fails with an error, this class rolls it back. If PHP
- * stops in the middle of it (Ctrl+C, SIGTERM, a fatal error), the connection
- * closes and the database rolls it back. The transaction is started directly on
- * the client connection because Drupal commits the transactions it started
- * when PHP shuts down. If the process is killed or loses the database, the
- * database rolls the pass back too. Either way the next job repeats it.
+ * store with the links kept for the next pass, and the sitemap files. The pass
+ * is one transaction on that connection. If the pass fails or the process is
+ * stopped or killed, nothing of the pass is saved and the next job repeats it.
  *
  * Entities are loaded and caches written on the default connection, outside
  * that transaction, so a pass does not keep other requests waiting.
- *
- * A lock on the default lock backend, taken before the transaction starts and
- * released after it ends, lets only one process run a pass at a time.
  */
 class MassQueueWorker extends QueueWorker {
-
-  /**
-   * The lock that one process holds for a whole pass.
-   */
-  public const PASS_LOCK_ID = 'mass_site_map:generation_pass';
-
-  /**
-   * Seconds after which the pass lock of a killed process expires.
-   *
-   * Has to be longer than any pass: generate_duration (15 seconds on
-   * mass.gov), plus building the queue in the first pass and replacing the
-   * published sitemap in the last one. A job that starts right after a killed
-   * one waits up to this long.
-   */
-  protected const PASS_LOCK_TIMEOUT = 600;
 
   /**
    * The connection that the pass writes through.
@@ -60,14 +35,9 @@ class MassQueueWorker extends QueueWorker {
   protected Connection $database;
 
   /**
-   * The lock backend of the site, for the pass lock.
+   * The cache tags checksum service.
    */
-  protected LockBackendInterface $passLock;
-
-  /**
-   * The logger.
-   */
-  protected LoggerInterface $passLogger;
+  protected CacheTagsChecksumInterface $cacheTagsChecksum;
 
   /**
    * Whether a pass is running in this process.
@@ -86,15 +56,12 @@ class MassQueueWorker extends QueueWorker {
    *
    * @param \Drupal\Core\Database\Connection $database
    *   The connection that the pass writes through.
-   * @param \Drupal\Core\Lock\LockBackendInterface $pass_lock
-   *   The lock backend of the site.
-   * @param \Drupal\Core\Logger\LoggerChannelFactoryInterface $logger_factory
-   *   The logger factory.
+   * @param \Drupal\Core\Cache\CacheTagsChecksumInterface $cache_tags_checksum
+   *   The cache tags checksum service.
    */
-  public function setPassServices(Connection $database, LockBackendInterface $pass_lock, LoggerChannelFactoryInterface $logger_factory): void {
+  public function setPassServices(Connection $database, CacheTagsChecksumInterface $cache_tags_checksum): void {
     $this->database = $database;
-    $this->passLock = $pass_lock;
-    $this->passLogger = $logger_factory->get('simple_sitemap');
+    $this->cacheTagsChecksum = $cache_tags_checksum;
   }
 
   /**
@@ -110,9 +77,9 @@ class MassQueueWorker extends QueueWorker {
   /**
    * {@inheritdoc}
    *
-   * The first pass of a build calls this inside its transaction. Drush, the
-   * settings form and the deploy hook call it on its own, and then it is a
-   * pass of its own, so a killed rebuild does not leave half a queue.
+   * The first pass of a build calls this inside its transaction. Drush and the
+   * settings form call it on its own, and then it is a pass of its own, so a
+   * killed rebuild does not leave half a queue.
    */
   public function rebuildQueue($sitemaps = []): QueueWorker {
     if ($this->passIsOpen) {
@@ -125,81 +92,75 @@ class MassQueueWorker extends QueueWorker {
   }
 
   /**
-   * Runs a pass in one transaction under the pass lock.
+   * Runs a pass in one transaction, while no other process runs one.
    *
    * @param callable $pass
    *   The work of the pass.
    */
   protected function runPass(callable $pass): void {
-    $this->acquirePassLock();
+    // The contributed worker takes this lock too, but releases it before the
+    // transaction ends.
+    if (!$this->lock->acquire(static::LOCK_ID)) {
+      throw new \RuntimeException('Unable to acquire a lock for sitemap generation: another process is working on the sitemap.');
+    }
+    // Another process can have changed the queue since the last pass of this
+    // one, so forget the item counts.
+    $this->resetWorker();
+    $this->publishedSitemaps = [];
+    $this->passIsOpen = TRUE;
+    // Drupal commits its own transactions when PHP shuts down, so also after
+    // Ctrl+C or a fatal error. It does not know about this one.
+    $client = $this->database->getClientConnection();
     try {
-      $this->publishedSitemaps = [];
-      $client = $this->database->getClientConnection();
+      // On a deadlock MySQL rolls back the whole transaction, and the queue and
+      // the key-value store of Drupal repeat only their last write. Without
+      // autocommit that write is not saved at once, and the missing savepoint
+      // makes the pass fail at its end.
+      $client->exec('SET autocommit = 0');
       $client->beginTransaction();
-      $this->passIsOpen = TRUE;
-      try {
-        $pass();
-      }
-      catch (\Throwable $e) {
-        $this->rollBackPass();
-        throw $e;
-      }
-      $this->passIsOpen = FALSE;
+      $client->exec('SAVEPOINT sitemap_pass');
+      $pass();
+      $this->failPassOnDatabaseError(function () use ($client) {
+        $client->exec('RELEASE SAVEPOINT sitemap_pass');
+      });
       $client->commit();
-      if ($this->publishedSitemaps) {
-        // The contributed storage invalidated these tags inside the pass,
-        // before other requests could see the new sitemap.
-        Cache::invalidateTags(Cache::buildTags('simple_sitemap', array_unique($this->publishedSitemaps)));
-      }
     }
     finally {
-      try {
-        $this->passLock->release(static::PASS_LOCK_ID);
-      }
-      catch (\Throwable $e) {
-        $this->passLogger->error('Could not release the sitemap pass lock: @message', ['@message' => $e->getMessage()]);
-      }
+      $this->passIsOpen = FALSE;
+      $this->closePass();
+    }
+    if ($this->publishedSitemaps) {
+      // The contributed storage invalidated these tags before other requests
+      // could see the new sitemap. Drupal ignores a second invalidation in the
+      // same process unless the service is reset.
+      $this->cacheTagsChecksum->reset();
+      Cache::invalidateTags(Cache::buildTags('simple_sitemap', $this->publishedSitemaps));
     }
   }
 
   /**
-   * Takes the pass lock, waiting for another process to finish its pass.
-   *
-   * That can be a running job, or a killed one whose lock has to expire.
+   * Rolls back a pass that was not committed and releases the lock.
    */
-  protected function acquirePassLock(): void {
-    if ($this->passLock->acquire(static::PASS_LOCK_ID, static::PASS_LOCK_TIMEOUT)) {
-      return;
+  protected function closePass(): void {
+    try {
+      $client = $this->database->getClientConnection();
+      $client->exec('ROLLBACK');
+      $client->exec('SET autocommit = 1');
+      $this->lock->releaseAll();
     }
-    $this->passLock->wait(static::PASS_LOCK_ID, static::PASS_LOCK_TIMEOUT);
-    if (!$this->passLock->acquire(static::PASS_LOCK_ID, static::PASS_LOCK_TIMEOUT)) {
-      throw new \RuntimeException(sprintf('Unable to acquire the sitemap pass lock %s within %d seconds.', static::PASS_LOCK_ID, static::PASS_LOCK_TIMEOUT));
+    catch (\Throwable $e) {
+      // Without the connection the database does the same on its own.
+      $this->logger->m('Lost the database connection of the sitemap pass: @message', ['@message' => $e->getMessage()])->log('error');
     }
   }
 
   /**
-   * Rolls back the running pass and forgets what it had in memory.
+   * {@inheritdoc}
    */
-  protected function rollBackPass(): void {
-    if (!$this->passIsOpen) {
-      return;
-    }
-    $this->passIsOpen = FALSE;
-    try {
-      $this->database->getClientConnection()->rollBack();
-    }
-    catch (\Throwable $e) {
-      $this->passLogger->error('Could not roll back the sitemap pass: @message', ['@message' => $e->getMessage()]);
-    }
-    try {
-      // The rollback removed the row of the contributed lock. Forget the lock,
-      // so a retry in this process can take it again.
-      $this->lock->release(static::LOCK_ID);
-    }
-    catch (\Throwable $e) {
-      $this->passLogger->error('Could not release the sitemap lock: @message', ['@message' => $e->getMessage()]);
-    }
-    $this->resetWorker();
+  protected function generateResultsFromElement($element): void {
+    $this->failPassOnDatabaseError(function () use ($element) {
+      parent::generateResultsFromElement($element);
+    });
   }
 
   /**
@@ -224,19 +185,18 @@ class MassQueueWorker extends QueueWorker {
   }
 
   /**
-   * Stops the pass on a database error instead of going on without it.
+   * Stops the pass on a database error instead of going on without the links.
    *
-   * The contributed worker catches every \Exception around these writes, logs
-   * it and goes on. After a database error such as a deadlock the database
-   * may have rolled the pass back already, and going on would write the rest
-   * of the pass outside a transaction.
+   * The contributed worker catches every \Exception that a queue item causes,
+   * logs it and deletes the item. That is fine for a page that cannot be
+   * loaded, but after a lost connection it would empty the queue.
    *
-   * @param callable $write
-   *   Writes to the sitemap files.
+   * @param callable $step
+   *   A step of the pass.
    */
-  protected function failPassOnDatabaseError(callable $write): void {
+  protected function failPassOnDatabaseError(callable $step): void {
     try {
-      $write();
+      $step();
     }
     catch (DatabaseException | \PDOException $e) {
       throw new SitemapPassFailedError('The sitemap pass failed on a database error: ' . $e->getMessage(), 0, $e);

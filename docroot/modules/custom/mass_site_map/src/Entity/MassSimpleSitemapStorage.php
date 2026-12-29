@@ -21,17 +21,9 @@ class MassSimpleSitemapStorage extends SimpleSitemapStorage {
    * {@inheritdoc}
    */
   public static function createInstance(ContainerInterface $container, EntityTypeInterface $entity_type) {
-    return new static(
-      $entity_type,
-      $container->get('config.factory'),
-      $container->get('uuid'),
-      $container->get('language_manager'),
-      $container->get('entity.memory_cache'),
-      $container->get('mass_site_map.database'),
-      $container->get('datetime.time'),
-      $container->get('entity_type.manager'),
-      $container->get('simple_sitemap.settings')
-    );
+    $storage = parent::createInstance($container, $entity_type);
+    $storage->database = $container->get('mass_site_map.database');
+    return $storage;
   }
 
 }

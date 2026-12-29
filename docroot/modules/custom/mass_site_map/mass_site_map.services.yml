@@ -1,0 +1,10 @@
+services:
+  mass_site_map.database:
+    class: Drupal\Core\Database\Connection
+    factory: Drupal\mass_site_map\Database\SitemapConnection::get
+  mass_site_map.keyvalue:
+    class: Drupal\Core\KeyValueStore\KeyValueDatabaseFactory
+    arguments: ['@serialization.phpserialize', '@mass_site_map.database']
+  mass_site_map.lock:
+    class: Drupal\mass_site_map\Lock\SitemapLock
+    arguments: ['@mass_site_map.database']

@@ -4,20 +4,22 @@ declare(strict_types=1);
 
 namespace Drupal\Tests\mass_site_map\Kernel;
 
+use Drupal\Core\Cache\DatabaseCacheTagsChecksum;
 use Drupal\Core\Database\Connection;
 use Drupal\Core\Database\Database;
 use Drupal\Core\DependencyInjection\ContainerBuilder;
 use Drupal\Core\DependencyInjection\ServiceModifierInterface;
+use Drupal\Core\Form\FormState;
 use Drupal\Core\KeyValueStore\DatabaseStorage;
-use Drupal\Core\Lock\DatabaseLockBackend;
 use Drupal\Core\Queue\DatabaseQueue;
 use Drupal\KernelTests\KernelTestBase;
 use Drupal\mass_site_map\Database\SitemapConnection;
-use Drupal\mass_site_map\Entity\MassSimpleSitemapStorage;
+use Drupal\mass_site_map\Lock\SitemapLock;
 use Drupal\mass_site_map\Queue\MassQueueWorker;
 use Drupal\mass_site_map\Queue\SitemapPassFailedError;
 use Drupal\node\Entity\Node;
 use Drupal\node\Entity\NodeType;
+use Drupal\simple_sitemap\Queue\QueueWorker;
 use Drupal\user\Entity\Role;
 use Drupal\user\Entity\User;
 use Drupal\user\RoleInterface;
@@ -25,7 +27,6 @@ use PHPUnit\Framework\Attributes\CoversClass;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\Attributes\Group;
 use PHPUnit\Framework\Attributes\RunTestsInSeparateProcesses;
-use Symfony\Component\DependencyInjection\Reference;
 
 /**
  * Tests that sitemap generation loses no links when a job is stopped.
@@ -53,7 +54,7 @@ class InterruptedGenerationTest extends KernelTestBase implements ServiceModifie
   ];
 
   /**
-   * Sitemap connections that this test opened.
+   * Sitemap connections of the earlier processes.
    *
    * @var \Drupal\Core\Database\Connection[]
    */
@@ -72,6 +73,9 @@ class InterruptedGenerationTest extends KernelTestBase implements ServiceModifie
     if (($info['default']['driver'] ?? NULL) !== 'mysql') {
       $this->markTestSkipped('Needs MySQL in MYSQL_HOST or SIMPLETEST_DB.');
     }
+    // A table that another session locked gives an error after two seconds. The
+    // MySQL default is a year.
+    $info['default']['init_commands']['lock_wait_timeout'] = 'SET SESSION lock_wait_timeout = 2';
     return $info;
   }
 
@@ -79,11 +83,8 @@ class InterruptedGenerationTest extends KernelTestBase implements ServiceModifie
    * {@inheritdoc}
    */
   public function alter(ContainerBuilder $container) {
-    // Kernel tests have no real locks. The site keeps its locks in the
-    // database, on the default connection.
-    $container->register('lock', RecordingLockBackend::class)
-      ->addArgument(new Reference('database'));
     $container->getDefinition('simple_sitemap.queue')->setClass(InterruptibleQueue::class);
+    $container->getDefinition('mass_site_map.lock')->setClass(RecordingLock::class);
   }
 
   /**
@@ -99,7 +100,6 @@ class InterruptedGenerationTest extends KernelTestBase implements ServiceModifie
     $this->installConfig(['system', 'user', 'simple_sitemap']);
     // The site has these tables. Creating one inside a pass would commit it.
     $database = $this->container->get('database');
-    (new DatabaseLockBackend($database))->acquire('mass_site_map_test');
     (new DatabaseQueue('mass_site_map_test', $database))->createItem(1);
     (new DatabaseStorage('mass_site_map_test', $this->container->get('serialization.phpserialize'), $database))->set('test', 1);
 
@@ -113,7 +113,7 @@ class InterruptedGenerationTest extends KernelTestBase implements ServiceModifie
       ->set('max_links', 5)
       ->set('entities_per_queue_item', 1)
       ->set('remove_duplicates', FALSE)
-      ->set('generate_duration', 0)
+      ->set('generate_duration', 600000)
       ->save();
     $this->container->get('simple_sitemap.entity_manager')
       ->enableEntityType('node')
@@ -130,16 +130,10 @@ class InterruptedGenerationTest extends KernelTestBase implements ServiceModifie
    */
   protected function tearDown(): void {
     // A pass that a failed test left open would block dropping the tables.
-    $open = (new \ReflectionProperty(Database::class, 'connections'))->getValue();
-    foreach (array_merge($this->sitemapConnections, [$open['default'][SitemapConnection::TARGET] ?? NULL]) as $connection) {
-      if ($connection === NULL) {
-        continue;
-      }
+    $this->forgetSitemapConnection();
+    foreach ($this->sitemapConnections as $connection) {
       try {
-        $client = $connection->getClientConnection();
-        if ($client->inTransaction()) {
-          $client->rollBack();
-        }
+        $connection->getClientConnection()->exec('ROLLBACK');
       }
       catch (\Throwable) {
         // The connection is gone.
@@ -149,40 +143,65 @@ class InterruptedGenerationTest extends KernelTestBase implements ServiceModifie
   }
 
   /**
-   * The module replaces the worker and the storage of the sitemap files.
+   * The second connection opens on first use, not on every form.
    */
-  public function testServices(): void {
-    $this->assertInstanceOf(MassQueueWorker::class, $this->container->get('simple_sitemap.queue_worker'));
-    $this->assertInstanceOf(MassSimpleSitemapStorage::class, $this->container->get('entity_type.manager')->getStorage('simple_sitemap'));
-    $sitemap_database = $this->container->get('mass_site_map.database');
-    $this->assertNotSame($this->container->get('database'), $sitemap_database);
-    $this->assertSame(SitemapConnection::TARGET, $sitemap_database->getTarget());
+  public function testConnectionOpensOnUse(): void {
+    $worker = $this->newProcess();
+    $form = [];
+    $this->container->get('simple_sitemap.form_helper')->formAlter($form, new FormState());
+    $this->assertNull($this->openSitemapConnection());
+
+    $worker->generate();
+    $this->assertNotNull($this->openSitemapConnection());
+    $this->assertNotSame($this->container->get('database'), $this->openSitemapConnection());
   }
 
   /**
-   * A pass holds the pass lock, and only the sitemap connection is in it.
+   * While a pass runs, no other process can start one.
    */
   public function testPassRunsAlone(): void {
-    $this->newProcess()->generate();
+    $worker = $this->newProcess();
+    $other_process = new SitemapLock($this->otherSession());
+    $cache_tags = new DatabaseCacheTagsChecksum($this->container->get('database'));
+    $sitemap_checksum = NULL;
+    /** @var \Drupal\Tests\mass_site_map\Kernel\RecordingLock $lock */
+    $lock = $this->container->get('mass_site_map.lock');
+    // This runs at the end of the queue rebuild and at the end of the pass.
+    $lock->beforeCommit = function () use ($other_process, $cache_tags, &$sitemap_checksum) {
+      $this->assertFalse($other_process->lockMayBeAvailable(QueueWorker::LOCK_ID));
+      $this->assertFalse($other_process->acquire(QueueWorker::LOCK_ID));
+      $this->assertFalse($this->container->get('database')->inTransaction(), 'Other writes are not held.');
+      $cache_tags->reset();
+      $sitemap_checksum = $cache_tags->getCurrentChecksum(['simple_sitemap:default']);
+    };
+    $worker->generate();
     $this->assertSame($this->links(1, 20), $this->getLinks(1));
-    $lock = $this->container->get('lock');
-    $this->assertSame([['acquire', TRUE, FALSE], ['release', FALSE]], $lock->passLockLog);
-    $seen = $this->queue()->seen;
-    $this->assertCount(20, $seen);
-    foreach ($seen as $item) {
-      $this->assertSame([
-        'pass_lock_free' => FALSE,
-        'contrib_lock_free' => TRUE,
-        'default_in_transaction' => FALSE,
-        'sitemap_in_transaction' => TRUE,
-      ], $item);
+    $this->assertSame([FALSE], $lock->releasedInPass);
+    $cache_tags->reset();
+    $this->assertFalse($cache_tags->isValid($sitemap_checksum, ['simple_sitemap:default']), 'The new sitemap replaces the cached one.');
+
+    // With the lock taken, jobs and the settings form stop with a message.
+    $lock->beforeCommit = NULL;
+    $this->assertTrue($other_process->acquire(QueueWorker::LOCK_ID));
+    $generator = $this->container->get('simple_sitemap.generator')->setSitemaps(['default']);
+    $messenger = $this->container->get('messenger');
+    $generator->rebuildQueue();
+    $this->assertCount(1, $messenger->deleteByType('error'));
+    $generator->generate(QueueWorker::GENERATE_TYPE_BACKEND);
+    $this->assertCount(1, $messenger->deleteByType('error'));
+    try {
+      $worker->generate();
+      $this->fail('Two passes ran at the same time.');
     }
+    catch (\RuntimeException $e) {
+      $this->assertStringStartsWith('Unable to acquire a lock', $e->getMessage());
+      $this->assertSame(0, $this->snapshot()['queue']);
+    }
+    $other_process->release(QueueWorker::LOCK_ID);
 
     // A rebuild of the queue on its own, as drush runs it, is a pass too.
-    $lock->passLockLog = [];
-    $this->newProcess();
-    $this->container->get('simple_sitemap.generator')->setSitemaps(['default'])->rebuildQueue();
-    $this->assertSame([['acquire', TRUE, FALSE], ['release', FALSE]], $lock->passLockLog);
+    $generator->rebuildQueue();
+    $this->assertSame([FALSE, FALSE], $lock->releasedInPass);
     $this->assertSame(20, $this->snapshot()['queue']);
   }
 
@@ -190,10 +209,9 @@ class InterruptedGenerationTest extends KernelTestBase implements ServiceModifie
    * A stopped pass leaves nothing behind, and the next job repeats it.
    */
   #[DataProvider('stopProvider')]
-  public function testStoppedPassIsRepeated(string $how, string $error): void {
+  public function testStoppedPassIsRepeated(string $how, int $after, string $error): void {
     // The first pass runs out of time after 7 pages: one finished file with 5
     // links, and 2 links kept for the next pass.
-    $this->setPassDuration(3000);
     $worker = $this->newProcess();
     $this->queue()->endPassAfter = 7;
     $worker->generate();
@@ -201,25 +219,23 @@ class InterruptedGenerationTest extends KernelTestBase implements ServiceModifie
     $before = $this->snapshot();
     $this->assertSame(13, $before['queue']);
 
-    // The second pass writes another file at page 10 and stops.
-    $this->setPassDuration(0);
+    // The second pass writes another file at page 10.
     $worker = $this->newProcess();
     $queue = $this->queue();
-    $queue->stopAfter = $how === 'database error' ? 2 : 6;
+    $queue->stopAfter = $after;
     $queue->stop = $this->stopper($how);
     try {
       $worker->generate();
       $this->fail('The pass did not stop.');
     }
     catch (\Throwable $e) {
+      $this->otherSession()->query('UNLOCK TABLES');
       $this->assertInstanceOf($error, $e);
     }
-    finally {
-      $this->blocker()?->query('UNLOCK TABLES');
-    }
-    $this->waitForKilledConnections();
-    if ($how === 'error' || $how === 'database error') {
-      $this->assertFalse($queue->getConnection()->getClientConnection()->inTransaction(), 'The pass was rolled back.');
+    // The database needs a moment to end a killed session.
+    $lock = new SitemapLock($this->otherSession());
+    for ($i = 0; $i < 100 && !$lock->lockMayBeAvailable(QueueWorker::LOCK_ID); $i++) {
+      usleep(50000);
     }
     $this->assertSame($before, $this->snapshot(), 'The stopped pass left nothing behind.');
 
@@ -228,14 +244,16 @@ class InterruptedGenerationTest extends KernelTestBase implements ServiceModifie
   }
 
   /**
-   * Ways a pass stops, and what it throws.
+   * Ways a pass stops, after how many of its pages, and what it throws.
    */
   public static function stopProvider(): array {
     return [
-      'error' => ['error', \Error::class],
-      'shutdown, such as Ctrl+C or a fatal error' => ['shutdown', \Error::class],
-      'killed process' => ['killed', \Error::class],
-      'database error' => ['database error', SitemapPassFailedError::class],
+      'error' => ['error', 6, \Error::class],
+      'shutdown, such as Ctrl+C or a fatal error' => ['shutdown', 6, \Error::class],
+      'killed process' => ['killed', 6, \Error::class],
+      'file not written' => ['simple_sitemap', 2, SitemapPassFailedError::class],
+      'page not loaded' => ['node_field_data', 6, SitemapPassFailedError::class],
+      'transaction rolled back by the database' => ['rollback', 6, SitemapPassFailedError::class],
     ];
   }
 
@@ -260,22 +278,29 @@ class InterruptedGenerationTest extends KernelTestBase implements ServiceModifie
   }
 
   /**
-   * The job that starts right after a killed one waits for its lock.
+   * Two processes that run passes in turn finish the build.
    */
-  public function testNextJobWaitsForStaleLock(): void {
-    $worker = $this->newProcess();
-    $killed = new DatabaseLockBackend($this->container->get('database'));
-    $this->assertTrue($killed->acquire(MassQueueWorker::PASS_LOCK_ID, 1.5));
+  public function testTwoProcessesInTurn(): void {
+    $first = $this->newProcess();
+    $this->queue()->endPassAfter = 7;
+    $first->generate();
+    // The batch counts the queue after every pass.
+    $this->assertSame(13, $first->getQueuedElementCount());
 
-    $worker->generate();
+    $second = $this->newProcess();
+    $this->queue()->endPassAfter = 6;
+    $second->generate();
+    $this->assertSame(7, $second->getQueuedElementCount());
+
+    $first->generate();
     $this->assertSame($this->links(1, 20), $this->getLinks(1));
-    $this->assertTrue($killed->lockMayBeAvailable(MassQueueWorker::PASS_LOCK_ID), 'The lock is released.');
   }
 
   /**
-   * Returns what stops the process at the given item.
+   * Returns what happens to a pass.
    */
-  protected function stopper(string $how): callable {
+  protected function stopper(string $how): \Closure {
+    $sitemap_database = $this->container->get('mass_site_map.database');
     return match ($how) {
       'error' => function () {
         throw new \Error('Stopped');
@@ -284,25 +309,25 @@ class InterruptedGenerationTest extends KernelTestBase implements ServiceModifie
       // signal that Drush handles, and Drupal commits its open transactions
       // there. The pass must still be open afterwards: the database rolls it
       // back when the connection closes.
-      'shutdown' => function (InterruptibleQueue $queue) {
+      'shutdown' => function () use ($sitemap_database) {
         _drupal_shutdown_function();
-        if (!$queue->getConnection()->getClientConnection()->inTransaction()) {
-          throw new \LogicException('The pass was committed at shutdown.');
-        }
+        $this->assertTrue($sitemap_database->getClientConnection()->inTransaction());
         throw new \Error('Stopped');
       },
       // The database rolls back the transaction of a connection that is gone.
-      'killed' => function (InterruptibleQueue $queue) {
-        $id = (int) $queue->getConnection()->query('SELECT CONNECTION_ID()')->fetchField();
+      'killed' => function () use ($sitemap_database) {
+        $id = (int) $sitemap_database->query('SELECT CONNECTION_ID()')->fetchField();
         $this->container->get('database')->query("KILL $id");
         throw new \Error('Stopped');
       },
-      // Another session locks the sitemap table, so writing the next file
-      // fails with a lock wait timeout.
-      'database error' => function (InterruptibleQueue $queue) {
-        $queue->getConnection()->query('SET SESSION lock_wait_timeout = 1');
-        $this->container->get('database')->query('SET SESSION lock_wait_timeout = 1');
-        $this->blocker(TRUE)->query('LOCK TABLES {simple_sitemap} WRITE');
+      // MySQL does this on a deadlock. Drupal repeats the last write of a queue
+      // or a key-value store then, so the pass goes on.
+      'rollback' => function () use ($sitemap_database) {
+        $sitemap_database->getClientConnection()->exec('ROLLBACK');
+      },
+      // Another session locks the table, so the pass gets a database error.
+      default => function () use ($how) {
+        $this->otherSession()->query('LOCK TABLES {' . $how . '} WRITE');
       },
     };
   }
@@ -311,20 +336,33 @@ class InterruptedGenerationTest extends KernelTestBase implements ServiceModifie
    * Returns a worker with nothing in memory, as in a new process.
    */
   protected function newProcess(): MassQueueWorker {
-    // Forget the sitemap connection without committing it, as a killed
-    // process would.
-    $connections = new \ReflectionProperty(Database::class, 'connections');
-    $all = $connections->getValue();
-    if (isset($all['default'][SitemapConnection::TARGET])) {
-      $this->sitemapConnections[] = $all['default'][SitemapConnection::TARGET];
-    }
-    unset($all['default'][SitemapConnection::TARGET]);
-    $connections->setValue(NULL, $all);
+    $this->forgetSitemapConnection();
     foreach (['mass_site_map.database', 'mass_site_map.lock', 'mass_site_map.keyvalue', 'simple_sitemap.queue', 'simple_sitemap.queue_worker', 'simple_sitemap.generator'] as $id) {
       $this->container->set($id, NULL);
     }
     $this->container->get('entity_type.manager')->clearCachedDefinitions();
+    $this->container->get('entity.memory_cache')->deleteAll();
     return $this->container->get('simple_sitemap.queue_worker');
+  }
+
+  /**
+   * Returns the sitemap connection of the current process, if it is open.
+   */
+  protected function openSitemapConnection(): ?Connection {
+    $connections = (new \ReflectionProperty(Database::class, 'connections'))->getValue();
+    return $connections['default'][SitemapConnection::TARGET] ?? NULL;
+  }
+
+  /**
+   * Makes the next process open its own sitemap connection.
+   *
+   * The old one stays open, so a pass that was not rolled back is noticed.
+   */
+  protected function forgetSitemapConnection(): void {
+    if ($connection = $this->openSitemapConnection()) {
+      $this->sitemapConnections[] = $connection;
+      Database::closeConnection(SitemapConnection::TARGET, 'default');
+    }
   }
 
   /**
@@ -335,39 +373,11 @@ class InterruptedGenerationTest extends KernelTestBase implements ServiceModifie
   }
 
   /**
-   * Returns a third session to the database, if it is open or requested.
+   * Returns a third session to the database.
    */
-  protected function blocker(bool $open = FALSE): ?Connection {
-    $info = Database::getConnectionInfo('default');
-    if (!isset($info['mass_site_map_test'])) {
-      if (!$open) {
-        return NULL;
-      }
-      Database::addConnectionInfo('default', 'mass_site_map_test', $info['default']);
-    }
+  protected function otherSession(): Connection {
+    Database::addConnectionInfo('default', 'mass_site_map_test', Database::getConnectionInfo('default')['default']);
     return Database::getConnection('mass_site_map_test', 'default');
-  }
-
-  /**
-   * Waits until the database has rolled back killed connections.
-   */
-  protected function waitForKilledConnections(): void {
-    for ($i = 0; $i < 100; $i++) {
-      $killed = $this->container->get('database')
-        ->query("SELECT COUNT(*) FROM information_schema.processlist WHERE [command] = 'Killed'")
-        ->fetchField();
-      if (!$killed) {
-        return;
-      }
-      usleep(50000);
-    }
-  }
-
-  /**
-   * Limits the time of a pass, in milliseconds. 0 is no limit.
-   */
-  protected function setPassDuration(int $duration): void {
-    $this->config('simple_sitemap.settings')->set('generate_duration', $duration)->save();
   }
 
   /**
@@ -379,7 +389,7 @@ class InterruptedGenerationTest extends KernelTestBase implements ServiceModifie
       'queue' => (int) $database->query("SELECT COUNT(*) FROM {queue} WHERE [name] = 'simple_sitemap_elements'")->fetchField(),
       'files' => $database->query('SELECT [delta], [link_count] FROM {simple_sitemap} WHERE [status] = 0 ORDER BY [delta]')->fetchAllKeyed(),
       'stash' => $database->query("SELECT [value] FROM {key_value} WHERE [collection] = 'simple_sitemap' AND [name] = 'queue_stashed_results'")->fetchField(),
-      'locks' => $database->query("SELECT [name] FROM {semaphore} WHERE [name] <> 'mass_site_map_test' ORDER BY [name]")->fetchCol(),
+      'lock_free' => (new SitemapLock($database))->lockMayBeAvailable(QueueWorker::LOCK_ID),
     ];
   }
 
