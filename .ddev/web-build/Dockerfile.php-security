@@ -1,7 +1,8 @@
 # PHP security update (CVE-2026-109618, CVE-2026-109619) without waiting for a DDEV release.
-# Bump PHP_MIN_VERSION on the next PHP security release to rebuild this layer.
+# On the next PHP security release raise the PHP version in composer.json. That
+# rebuilds this layer.
 ARG DDEV_PHP_VERSION
-ARG PHP_MIN_VERSION=8.4.29
+COPY --from=php-minimum /php-minimum /etc/php-minimum
 RUN curl -fsSL https://packages.sury.org/php/apt.gpg -o /usr/share/keyrings/deb.sury.org-php.gpg \
     && apt-get update \
     && DEBIAN_FRONTEND=noninteractive apt-get install -y --only-upgrade --no-install-recommends --no-remove \
@@ -10,6 +11,7 @@ RUN curl -fsSL https://packages.sury.org/php/apt.gpg -o /usr/share/keyrings/deb.
     && rm -rf /var/lib/apt/lists/* \
     && cli="$(php${DDEV_PHP_VERSION} -r 'echo PHP_VERSION;')" \
     && fpm="$(php-fpm${DDEV_PHP_VERSION} -v | awk 'NR==1{print $2}')" \
+    && PHP_MIN_VERSION="$(cat /etc/php-minimum)" \
     && echo "PHP CLI ${cli}, FPM ${fpm}, required ${PHP_MIN_VERSION} or later" \
     && dpkg --compare-versions "${cli}" ge "${PHP_MIN_VERSION}" \
     && dpkg --compare-versions "${fpm}" ge "${PHP_MIN_VERSION}" \

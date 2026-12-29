@@ -1,10 +1,10 @@
 #!/bin/bash
-# Installs the DDEV version in $DDEV_VERSION and sets CI-friendly globals.
-# The release archive is kept in the CircleCI cache (see the test job), so on a
-# cache hit nothing is downloaded from GitHub.
+# Installs DDEV and sets CI-friendly globals. The release archive is kept in the
+# CircleCI cache (see the install_ddev command), so on a cache hit nothing is
+# downloaded from GitHub.
 set -euo pipefail
 
-: "${DDEV_VERSION:?Set DDEV_VERSION}"
+DDEV_VERSION=v1.25.0
 download_dir="${HOME}/ddev-download"
 
 case "$(uname -m)" in

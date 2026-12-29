@@ -3,7 +3,7 @@
 # scripts/ma-refresh-local --db-prep-only feeds the whole dump through one
 # client, so the import used one CPU for about 25 minutes. Here the dump is cut
 # into one file per table while it downloads, and finished files are loaded in
-# parallel. Runs in the drupal container, then sanitizes like ma-refresh-local.
+# parallel. Runs in the DDEV web container, then sanitizes like ma-refresh-local.
 # Usage: import-backup.sh [workers]
 set -euo pipefail
 
@@ -11,8 +11,6 @@ workers="${1:-4}"
 dir="$(mktemp -d)"
 started="$(date +%s)"
 log() { echo "[$(($(date +%s) - started))s] $*"; }
-
-sudo apk add --no-cache gawk findutils pigz >/dev/null
 
 drush -y sql:create --extra=--disable-ssl-verify-server-cert
 url="$(drush ma:latest-backup-url prod)"

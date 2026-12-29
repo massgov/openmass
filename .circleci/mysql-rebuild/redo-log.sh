@@ -6,6 +6,7 @@
 # Usage: redo-log.sh disable|enable
 set -euo pipefail
 
+container=ddev-mass-dbmass
 action="${1:?Pass disable or enable}"
 case "${action}" in
   disable) expected=OFF ;;
@@ -16,11 +17,11 @@ esac
 # The first start initializes the data directory on a temporary server
 # (port 0), then starts the real one on 3306. The X Plugin also reports "ready
 # for connections" on 33060, hence the "mysqld:" and the trailing space. grep
-# without -q reads the whole log, so docker-compose does not die of SIGPIPE and
-# fail the pipeline.
+# without -q reads the whole log, so docker does not die of SIGPIPE and fail the
+# pipeline.
 ready=
 for _ in $(seq 90); do
-  if docker-compose logs --no-color mysql | grep 'mysqld: ready for connections.*port: 3306 ' >/dev/null; then
+  if docker logs "${container}" 2>&1 | grep 'mysqld: ready for connections.*port: 3306 ' >/dev/null; then
     ready=1
     break
   fi
@@ -31,14 +32,14 @@ if [[ -z "${ready}" ]]; then
   exit 1
 fi
 
-password="$(docker-compose logs --no-color mysql | grep -o 'GENERATED ROOT PASSWORD: [^ ]*' | tail -n 1 | cut -d ' ' -f 4 || true)"
+password="$(docker logs "${container}" 2>&1 | grep -o 'GENERATED ROOT PASSWORD: [^ ]*' | tail -n 1 | cut -d ' ' -f 4 || true)"
 if [[ -z "${password}" ]]; then
   echo "The mysql log has no generated root password." >&2
   exit 1
 fi
 
 mysql_root() {
-  docker-compose exec -T -e MYSQL_PWD="${password}" mysql mysql -uroot "$@"
+  docker exec -e MYSQL_PWD="${password}" "${container}" mysql -uroot "$@"
 }
 
 mysql_root -e "ALTER INSTANCE ${action^^} INNODB REDO_LOG"
