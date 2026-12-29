@@ -1,11 +1,18 @@
 <?php
 
+declare(strict_types=1);
+
 namespace Drupal\Tests\trashbin\ExistingSite;
 
 use Drupal\Core\Entity\EntityStorageInterface;
 use Drupal\Core\Entity\EntityTypeManagerInterface;
+use Drupal\Core\Path\PathValidatorInterface;
+use Drupal\pathauto\PathautoState;
+use Drupal\redirect\Entity\Redirect;
 use Drupal\trashbin\Drush\Commands\TrashbinCommands;
 use Drupal\trashbin\TrashbinPurgeCandidateQuery;
+use Drupal\trashbin\TrashbinPurgeRedirectGuard;
+use Drupal\trashbin\TrashbinPurgeRedirects;
 use Drush\Config\DrushConfig;
 use Drush\Log\DrushLoggerManager;
 use MassGov\Dtt\MassExistingSiteBase;
@@ -82,6 +89,189 @@ class TrashbinCommandsTest extends MassExistingSiteBase {
 
     $storage->resetCache([$nid]);
     $this->assertNotNull($storage->load($nid), 'Simulate must leave the fixture intact.');
+  }
+
+  /**
+   * Pathauto's old public alias redirect survives purging its original node.
+   */
+  public function testPurgePreservesAutomaticPublicAliasRedirect(): void {
+    $node = $this->createNode([
+      'type' => 'org_page',
+      'title' => 'Trashbin Pathauto fixture ' . $this->randomMachineName(),
+      'moderation_state' => 'published',
+      'path' => ['pathauto' => PathautoState::CREATE],
+    ]);
+    $nid = (int) $node->id();
+    $base = '/node/' . $nid;
+    $alias_manager = \Drupal::service('path_alias.manager');
+    $public = $alias_manager->getAliasByPath($base, 'en');
+    $this->assertNotSame($base, $public, 'Pathauto must generate the published alias.');
+
+    $node->set('moderation_state', 'trash');
+    $node->save();
+    $this->assertSame($public . '---unpublished', $alias_manager->getAliasByPath($base, 'en'));
+    $redirect_storage = \Drupal::entityTypeManager()->getStorage('redirect');
+    $redirects = $redirect_storage->loadByProperties(['redirect_source__path' => ltrim($public, '/')]);
+    $this->assertCount(1, $redirects, 'Trashing must create the automatic old-alias redirect.');
+    $redirect = reset($redirects);
+    $this->markEntityForCleanup($redirect);
+    $this->assertSame('internal:' . $base, $redirect->getRedirect()['uri']);
+    $original = $redirect->toArray();
+    $this->forceNodeActivity($nid, (int) $node->getRevisionId(), 10000);
+    $this->assertWindowContains('node', 1, [$nid]);
+
+    $this->createCommand(simulate: TRUE)->purge('node', ['max' => 1, 'days-ago' => 180]);
+    $node_storage = \Drupal::entityTypeManager()->getStorage('node');
+    $node_storage->resetCache([$nid]);
+    $redirect_storage->resetCache([$redirect->id()]);
+    $this->assertNotNull($node_storage->load($nid));
+    $this->assertSame($original, $redirect_storage->load($redirect->id())->toArray());
+
+    $this->createCommand()->purge('node', ['max' => 1, 'days-ago' => 180]);
+    $node_storage->resetCache([$nid]);
+    $redirect_storage->resetCache([$redirect->id()]);
+    $this->assertNull($node_storage->load($nid), 'An automatic self-reference must not block permanent deletion.');
+    $saved = $redirect_storage->load($redirect->id());
+    $this->assertNotNull($saved, 'The automatic public-path redirect must survive deletion hooks.');
+    $this->assertSame($original, $saved->toArray(), 'Preserve the original redirect identity and fields.');
+    $this->assertEmpty(\Drupal::entityTypeManager()->getStorage('path_alias')->loadByProperties(['path' => $base]));
+    $this->assertCount(1, $redirect_storage->loadByProperties([
+      'redirect_source__path' => [ltrim($public, '/'), ltrim($public . '---unpublished', '/'), ltrim($base, '/')],
+    ]), 'The automatic record must not create additional redirects back to the deleted node.');
+  }
+
+  /**
+   * Simulation plans redirect transfer; only a real purge saves it.
+   */
+  public function testRedirectTransferRunsOnlyForPermanentPurge(): void {
+    $nid = $this->createTrashedOrgPageWithActivity(10000);
+    $target = $this->createNode([
+      'type' => 'org_page',
+      'title' => $this->randomMachineName(),
+      'moderation_state' => 'published',
+    ]);
+    $outgoing = Redirect::create([
+      'redirect_source' => ['path' => 'node/' . $nid],
+      'redirect_redirect' => ['uri' => 'internal:/node/' . $target->id()],
+      'language' => 'en',
+      'status_code' => 301,
+    ]);
+    $outgoing->save();
+    $this->markEntityForCleanup($outgoing);
+    $incoming = Redirect::create([
+      'redirect_source' => ['path' => 'trashbin-command-' . $this->randomMachineName()],
+      'redirect_redirect' => ['uri' => 'entity:node/' . $nid],
+      'language' => 'en',
+      'status_code' => 302,
+    ]);
+    $incoming->save();
+    $this->markEntityForCleanup($incoming);
+    $this->assertWindowContains('node', 1, [$nid]);
+
+    $this->createCommand(simulate: TRUE)->purge('node', ['max' => 1, 'days-ago' => 180]);
+    $storage = \Drupal::entityTypeManager()->getStorage('redirect');
+    $storage->resetCache();
+    $this->assertSame('entity:node/' . $nid, $storage->load($incoming->id())->getRedirect()['uri']);
+    $this->assertNotNull(\Drupal::entityTypeManager()->getStorage('node')->load($nid));
+
+    $this->createCommand()->purge('node', ['max' => 1, 'days-ago' => 180]);
+    $storage->resetCache();
+    $this->assertSame('internal:/node/' . $target->id(), $storage->load($incoming->id())->getRedirect()['uri']);
+    $this->assertNull(\Drupal::entityTypeManager()->getStorage('node')->load($nid));
+  }
+
+  /**
+   * An unresolved redirect skips its node and the purge continues the batch.
+   */
+  public function testUnresolvedRedirectSkipsOnlyItsNode(): void {
+    $blocked = $this->createTrashedOrgPageWithActivity(10000);
+    $healthy = $this->createTrashedOrgPageWithActivity(20000);
+    $incoming = Redirect::create([
+      'redirect_source' => ['path' => 'trashbin-blocked-' . $this->randomMachineName()],
+      'redirect_redirect' => ['uri' => 'internal:/node/' . $blocked],
+      'language' => 'en',
+      'status_code' => 301,
+    ]);
+    $incoming->save();
+    $this->markEntityForCleanup($incoming);
+    $redirect_storage = \Drupal::entityTypeManager()->getStorage('redirect');
+    $redirect_storage->resetCache([$incoming->id()]);
+    $original = $redirect_storage->load($incoming->id())->toArray();
+    $this->assertWindowContains('node', 2, [$blocked, $healthy]);
+    $this->createCommand(simulate: TRUE)->purge('node', ['max' => 2, 'days-ago' => 180]);
+    $storage = \Drupal::entityTypeManager()->getStorage('node');
+    $storage->resetCache([$blocked, $healthy]);
+    $this->assertNotNull($storage->load($blocked));
+    $this->assertNotNull($storage->load($healthy));
+    $redirect_storage->resetCache([$incoming->id()]);
+    $this->assertSame($original, $redirect_storage->load($incoming->id())->toArray());
+
+    $this->createCommand()->purge('node', ['max' => 2, 'days-ago' => 180]);
+    $storage->resetCache([$blocked, $healthy]);
+    $this->assertNotNull($storage->load($blocked));
+    $this->assertNull($storage->load($healthy));
+    $redirect_storage->resetCache([$incoming->id()]);
+    $saved = $redirect_storage->load($incoming->id());
+    $this->assertNotNull($saved);
+    $this->assertSame($original, $saved->toArray());
+  }
+
+  /**
+   * Republishing during redirect planning makes the candidate ineligible.
+   */
+  public function testRepublishDuringRedirectPlanningBlocksDeletion(): void {
+    $nid = $this->createTrashedOrgPageWithActivity(10000);
+    $storage = \Drupal::entityTypeManager()->getStorage('node');
+    $old_revision = $storage->loadUnchanged($nid)->getRevisionId();
+    $target = $this->createNode([
+      'type' => 'org_page',
+      'title' => $this->randomMachineName(),
+      'moderation_state' => 'published',
+    ]);
+    $target_path = '/node/' . $target->id();
+    $replacement = Redirect::create([
+      'redirect_source' => ['path' => 'node/' . $nid],
+      'redirect_redirect' => ['uri' => 'internal:' . $target_path],
+      'language' => 'en',
+      'status_code' => 301,
+    ]);
+    $replacement->save();
+    $this->markEntityForCleanup($replacement);
+    $incoming = Redirect::create([
+      'redirect_source' => ['path' => 'trashbin-republished-' . $this->randomMachineName()],
+      'redirect_redirect' => ['uri' => 'entity:node/' . $nid],
+      'language' => 'en',
+      'status_code' => 301,
+    ]);
+    $incoming->save();
+    $this->markEntityForCleanup($incoming);
+    $redirect_storage = \Drupal::entityTypeManager()->getStorage('redirect');
+    $original = $redirect_storage->loadUnchanged($incoming->id())->toArray();
+
+    $published_revision = NULL;
+    $path_validator = \Drupal::service('path.validator');
+    $validator = $this->createMock(PathValidatorInterface::class);
+    $validator->method('getUrlIfValidWithoutAccessCheck')
+      ->willReturnCallback(function ($path) use ($path_validator, $target_path, $nid, $storage, &$published_revision) {
+        if ($path === $target_path && $published_revision === NULL) {
+          $node = $storage->loadUnchanged($nid);
+          $node->set('moderation_state', 'published');
+          $node->save();
+          $published_revision = $node->getRevisionId();
+        }
+        return $path_validator->getUrlIfValidWithoutAccessCheck($path);
+      });
+
+    $this->assertWindowContains('node', 1, [$nid]);
+    $this->createCommand(path_validator: $validator)->purge('node', ['max' => 1, 'days-ago' => 180]);
+
+    $this->assertNotNull($published_revision, 'The test must republish during planning.');
+    $this->assertNotEquals($old_revision, $published_revision);
+    $node = $storage->loadUnchanged($nid);
+    $this->assertNotNull($node);
+    $this->assertSame($published_revision, $node->getRevisionId());
+    $this->assertSame('published', $node->get('moderation_state')->value);
+    $this->assertSame($original, $redirect_storage->loadUnchanged($incoming->id())->toArray());
   }
 
   /**
@@ -284,11 +474,21 @@ class TrashbinCommandsTest extends MassExistingSiteBase {
   /**
    * Builds the command the same way Drush would, with test config.
    */
-  private function createCommand(bool $simulate = FALSE, ?EntityTypeManagerInterface $etm = NULL): TrashbinCommands {
+  private function createCommand(bool $simulate = FALSE, ?EntityTypeManagerInterface $etm = NULL, ?PathValidatorInterface $path_validator = NULL): TrashbinCommands {
     $command = new TrashbinCommands(
       $etm ?? \Drupal::entityTypeManager(),
       \Drupal::time(),
-      $this->purgeCandidateQuery()
+      $this->purgeCandidateQuery(),
+      $path_validator ? new TrashbinPurgeRedirects(
+        \Drupal::database(),
+        \Drupal::entityTypeManager(),
+        \Drupal::service('path_alias.manager'),
+        $path_validator,
+        \Drupal::configFactory(),
+        \Drupal::languageManager(),
+        $this->purgeCandidateQuery(),
+        \Drupal::service(TrashbinPurgeRedirectGuard::class),
+      ) : \Drupal::service(TrashbinPurgeRedirects::class),
     );
     $logger = new DrushLoggerManager();
     $logger->add('test', new NullLogger());
