@@ -1,6 +1,8 @@
 services:
   drupal:
-    image: wodby/php:8.4-dev-4.70.10
+    # The latest PHP 8.4. Drush does not run on a PHP version below the minimum
+    # in composer.json, so do not pin a patch version here.
+    image: wodby/php:8.4-dev
     volumes:
       - .:/var/www/html:${VOLUME_FLAGS-rw}
     environment:

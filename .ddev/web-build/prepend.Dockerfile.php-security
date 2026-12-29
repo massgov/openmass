@@ -1,0 +1,8 @@
+# Reads the PHP minimum from composer.json for Dockerfile.php-security. In a
+# separate stage, so that other changes in composer.json do not rebuild the web
+# image.
+ARG BASE_IMAGE
+FROM $BASE_IMAGE AS php-minimum
+ARG DDEV_PHP_VERSION
+COPY --from=project composer.json /tmp/composer.json
+RUN jq -er '.require.php' /tmp/composer.json | grep -oE "${DDEV_PHP_VERSION}\.[0-9]+" > /php-minimum
