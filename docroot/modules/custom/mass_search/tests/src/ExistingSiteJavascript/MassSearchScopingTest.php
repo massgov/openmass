@@ -27,28 +27,24 @@ class MassSearchScopingTest extends ExistingSiteSelenium2DriverTestBase {
     while ($form && $form->getTagName() !== 'form') {
       $form = $form->getParent();
     }
+    $start_url = $this->getUrl();
     $form->submit();
-    $this->assertSession();
+    $this->waitForNavigationAwayFrom($start_url);
 
     // Assert search results are scoped to microsite.
     $search_url = parse_url($this->getUrl());
-    $this->assertIsString('search.mass.gov', $search_url['host']);
+    $this->assertSame('search.mass.gov', $search_url['host'] ?? NULL);
     $this->assertEquals($search_url['query'], "q=$query");
 
     // Check each suggestion.
     for ($i = 0; $i < $suggestions_length; $i++) {
-      if ($i === 0) {
-        $this->drupalGet($massgov_page);
-        $this->assertSession();
-      }
+      // Load the page fresh. back() restores Chrome's back/forward cache,
+      // including the previous search query (microsite= stays in the URL).
+      $this->drupalGet($massgov_page);
       $suggestions = $this->getSearchSuggestions($query);
-      if (!isset($suggestions[$i])) {
-        continue;
-      }
+      $this->assertArrayHasKey($i, $suggestions, 'The same suggestion should be available after reloading.');
       $suggestion = $suggestions[$i];
-      $this->testSearchSuggestion($suggestion, $query);
-      $this->getSession()->executeScript("window.history.back();");
-      $this->assertSession();
+      $this->testSearchSuggestion($suggestion);
     }
   }
 
@@ -60,7 +56,7 @@ class MassSearchScopingTest extends ExistingSiteSelenium2DriverTestBase {
     $query = 'searchterm';
     $this->drupalGet($massgov_page);
 
-    // Get microsite's scoping value from metatag
+    // Get the microsite's scope from the metatag.
     $meta = $this->getCurrentPage()->find('css', 'meta[name="mg_microsite"]');
     $this->assertNotNull($meta);
     $microsite = $meta->getAttribute('content');
@@ -68,35 +64,36 @@ class MassSearchScopingTest extends ExistingSiteSelenium2DriverTestBase {
     // Check how many suggestions there are.
     $search_field = $this->setSearchInput($query);
     $suggestions_length = count($this->getSearchSuggestions($query));
+    $this->assertGreaterThan(0, $suggestions_length, 'Microsite search should offer suggestions.');
 
     // Perform search
     $form = $search_field;
     while ($form && $form->getTagName() !== 'form') {
       $form = $form->getParent();
     }
+    $start_url = $this->getUrl();
     $form->submit();
+    $this->waitForNavigationAwayFrom($start_url);
 
     // Assert search results are scoped to microsite.
     $search_url = parse_url($this->getUrl());
-    $this->assertIsString('search.mass.gov', $search_url['host']);
+    $this->assertSame('search.mass.gov', $search_url['host'] ?? NULL);
     $this->assertStringContainsString("microsite=$microsite", $search_url['query']);
 
     // Check each suggestion.
     for ($i = 0; $i < $suggestions_length; $i++) {
-      if ($i === 0) {
-        $this->drupalGet($massgov_page);
-        $this->assertSession();
-      }
-      $suggestion = $this->getSearchSuggestions($query)[$i];
+      // Load the page fresh. back() restores Chrome's back/forward cache,
+      // including the previous search query (microsite= stays in the URL).
+      $this->drupalGet($massgov_page);
+      $suggestions = $this->getSearchSuggestions($query);
+      $this->assertArrayHasKey($i, $suggestions, 'The same suggestion should be available after reloading.');
+      $suggestion = $suggestions[$i];
       $type = $suggestion->getAttribute('data-type');
-      $this->testSearchSuggestion($suggestion, $query);
+      $this->testSearchSuggestion($suggestion);
 
       if ($type !== 'microsite') {
         $this->assertStringNotContainsString("microsite=", parse_url($this->getUrl())['query']);
       }
-
-      $this->getSession()->executeScript("window.history.back();");
-      $this->assertSession();
     }
   }
 
@@ -145,23 +142,37 @@ class MassSearchScopingTest extends ExistingSiteSelenium2DriverTestBase {
    *
    * @param \Behat\Mink\Node\ElementInterface $suggestion
    *   The search suggestion.
-   * @param string $query
-   *   The search query.
    */
-  private function testSearchSuggestion($suggestion, $query) {
+  private function testSearchSuggestion($suggestion) {
     $type = $suggestion->getAttribute('data-type');
     $value = $suggestion->getAttribute('data-value');
-    $input = $this->setSearchInput($query);
-    $input->focus();
+    $start_url = $this->getUrl();
     $suggestion->click();
-    $this->assertSession();
+    $this->waitForNavigationAwayFrom($start_url);
     $search_url = parse_url($this->getUrl());
-    $this->assertIsString('search.mass.gov', $search_url['host']);
+    $this->assertSame('search.mass.gov', $search_url['host'] ?? NULL);
     if ($type && $value) {
       $this->assertStringContainsString("$type=$value", $search_url['query']);
     }
     $queryCount = count(explode("&", $search_url['query']));
     $this->assertLessThan(3, $queryCount);
+  }
+
+  /**
+   * Waits until the browser has left the given URL.
+   *
+   * The search form is submitted from JavaScript, and chromedriver returns
+   * from the click or submit before the browser starts loading the results.
+   *
+   * @param string $url
+   *   The URL of the page the search started from.
+   */
+  private function waitForNavigationAwayFrom(string $url): void {
+    $deadline = microtime(TRUE) + 10;
+    while ($this->getUrl() === $url && microtime(TRUE) < $deadline) {
+      usleep(100000);
+    }
+    $this->assertNotEquals($url, $this->getUrl(), 'The search did not leave the page.');
   }
 
 }
