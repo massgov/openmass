@@ -6,7 +6,15 @@ const { safeMessage } = require('./diagnostic-utils');
 
 // Each stylesheet check is bounded, so a hanging stylesheet uses up one of the
 // six checks instead of the whole preflight.
-async function preflight({ stylesheetTimeout = 10000 } = {}) {
+// Right after a deploy the target can answer 503 for several minutes (seen on
+// stage after deploy-test-refresh-db). The warmup in before() therefore waits
+// up to ten minutes here, at most ten seconds between requests, while requests
+// fail or answer a transient status (5xx, 408, 429). The limit is wall-clock
+// time, so slow or timed-out requests do not extend it. Any other unexpected
+// status fails at once.
+const AFTER_DEPLOY_WARMUP = { attempts: Infinity, delay: 1000, maxDelay: 10000, maxWait: 600000 };
+
+async function preflight({ stylesheetTimeout = 10000, warmup = AFTER_DEPLOY_WARMUP } = {}) {
   const representative = config.scenarios.find(scenario => scenario.label === 'Homepage') ||
     config.scenarios.find(scenario => (scenario.expectedStatus ?? 200) === 200);
   if (!representative) throw new Error('No representative page configured for readiness checks');
@@ -15,7 +23,7 @@ async function preflight({ stylesheetTimeout = 10000 } = {}) {
   try {
     const context = await browser.newContext({ ignoreHTTPSErrors: true });
     const page = await context.newPage();
-    await before(page, scenario, config.viewports[0], false, context);
+    await before(page, scenario, config.viewports[0], false, context, { warmup });
     await readiness.guard(page, scenario, async (step, attempt) => {
       page.setDefaultTimeout(10000);
       page.setDefaultNavigationTimeout(15000);

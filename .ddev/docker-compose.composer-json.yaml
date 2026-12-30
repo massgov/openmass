@@ -1,0 +1,7 @@
+# Lets the build of the web image read composer.json, see
+# web-build/prepend.Dockerfile.php-security.
+services:
+  web:
+    build:
+      additional_contexts:
+        project: ${DDEV_APPROOT}
