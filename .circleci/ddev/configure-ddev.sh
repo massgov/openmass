@@ -1,7 +1,7 @@
 #!/bin/bash
 # Prepares the throwaway CI checkout for DDEV: writes .ddev/.env and a CI
-# config file, removes the dbmass volume and the web-build Dockerfile, and
-# turns Selenium on. Usage: configure-ddev.sh <database image>
+# config file, and removes the dbmass volume and the web-build Dockerfile.
+# Usage: configure-ddev.sh <database image>
 # e.g. configure-ddev.sh massgov/mysql-sanitized:trimmed.arm
 set -euo pipefail
 
@@ -37,6 +37,3 @@ fi
 # the Tugboat, Jira, CircleCI, GitHub and New Relic CLIs, and the system
 # libraries Playwright needs for BackstopJS.
 rm .ddev/web-build/Dockerfile
-
-# Selenium is opt-in locally. `ddev service enable` no longer exists.
-mv .ddev/.disabled-services/docker-compose.selenium-chrome.yaml .ddev/
